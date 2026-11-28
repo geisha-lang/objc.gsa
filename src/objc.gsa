@@ -87,15 +87,15 @@ pub def idAdopt(raw: Ptr): Id a = Id(c_objc_adopt_foreign(raw, intToI64(64)))
 pub def idAdoptBytes(raw: Ptr, extBytes: Int64): Id a = Id(c_objc_adopt_foreign(raw, extBytes))
 
 /// Retain a nullable raw Objective-C pointer into `Option (Id a)`.
-pub def idRetainOpt(raw: Ptr): Option (Id a) =
+pub verified def idRetainOpt(raw: Ptr): Option (Id a) =
     if (ptrIsNull(raw)) None else Some(idRetain(raw))
 
 /// Adopt a nullable owned Objective-C pointer into `Option (Id a)`.
-pub def idAdoptOpt(raw: Ptr): Option (Id a) =
+pub verified def idAdoptOpt(raw: Ptr): Option (Id a) =
     if (ptrIsNull(raw)) None else Some(idAdopt(raw))
 
 /// Extract the underlying `ForeignPtr` from an `Id a`.
-pub def idForeignPtr(obj: Id a): ForeignPtr = match obj {
+pub verified def idForeignPtr(obj: Id a): ForeignPtr = match obj {
     Id(fp) -> fp,
 }
 
@@ -123,9 +123,8 @@ pub def fromNSString(s: Id NSString): String =
     })
 
 /// Copy a raw `NSString *` pointer into a Geisha UTF-8 `String`.
-pub def fromNSStringPtr(raw: Ptr): String =
-    if (ptrIsNull(raw)) ""
-    else fromNSString(idRetain(raw))
+pub verified def fromNSStringPtr(raw: Ptr): String =
+    if (ptrIsNull(raw)) "" else fromNSString(idRetain(raw))
 
 /// Allocate a new Objective-C subclass of `superName` named `className`.
 pub def objcAllocateClass(superName: String, className: String): Ptr = {

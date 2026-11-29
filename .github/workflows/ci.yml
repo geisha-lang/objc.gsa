@@ -17,12 +17,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Ensure xz is installed
+      - name: Ensure xz and z3 are installed
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           command -v xz >/dev/null 2>&1 || brew install xz
+          brew list z3 >/dev/null 2>&1 || brew install z3
 
       - name: Resolve Geisha compiler commit
         id: geisha-rev
@@ -41,7 +42,9 @@ jobs:
         if: steps.cache-geisha.outputs.cache-hit != 'true'
         run: |
           SRC="$(mktemp -d)"
-          git clone --depth 1 https://github.com/geisha-lang/geisha.gsa.git "$SRC"
+          git init "$SRC"
+          git -C "$SRC" fetch --depth 1 https://github.com/geisha-lang/geisha.gsa.git "${{ steps.geisha-rev.outputs.sha }}"
+          git -C "$SRC" checkout --detach FETCH_HEAD
           make -C "$SRC" runtime runtime-ios-sim stage1 stage2
           mkdir -p "$HOME/.geisha/bin" "$HOME/.geisha/lib"
           cp "$SRC/build/geisha2" "$HOME/.geisha/bin/geisha"
@@ -52,11 +55,13 @@ jobs:
       - name: Add Geisha to PATH
         run: echo "$HOME/.geisha/bin" >> "$GITHUB_PATH"
 
-      - name: Typecheck, API docs & macOS runtime test suite (default + stress GC)
+      - name: Typecheck, static verification, API docs & macOS runtime test suite (default + stress GC)
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           geisha check
+          geisha verify --json
+          geisha verify --pkg objc=src --src-root src --json tests/spec.gsa
           geisha doc objc >/dev/null
           geisha test
           GEISHA_GC_HEAP_WORDS=4096 geisha test

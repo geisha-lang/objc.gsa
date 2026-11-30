@@ -137,6 +137,11 @@ pub def objcAllocateClass(superName: String, className: String): Ptr = {
 pub def objcAddMethod(cls: Ptr, selName: String, imp: Ptr, typeEnc: String): Bool =
     c_class_addMethod(cls, c_sel_registerName(selName), imp, typeEnc)
 
+/// Add a typed method implementation (`imp` from `cFnPtrTyped`) with a compile-time derived
+/// Objective-C type encoding (`objcMethodEncoding(imp)`).
+pub def objcAddMethodTyped(cls: Ptr, selName: String, imp: CFnPtr a, typeEnc: String): Bool =
+    c_class_addMethod(cls, c_sel_registerName(selName), cFnPtrRaw(imp), typeEnc)
+
 /// Attach an Objective-C protocol by name to a class under construction.
 pub def objcAddProtocol(cls: Ptr, protoName: String): Bool =
     c_objc_add_protocol(cls, protoName) != 0
@@ -148,7 +153,18 @@ pub def objcRegisterClass(cls: Ptr): Void = c_objc_registerClassPair(cls)
 pub def objcSetAssocHandle(obj: Ptr, key: Ptr, handle: Int64): Void =
     c_objc_set_assoc_handle(obj, key, handle)
 
-/// Retrieve an associated GC handle previously attached via `objcSetAssocHandle` (0 if unset).
+/// Attach a typed `GCHandle a` (from `gcPin`) to any Objective-C object; automatically unpins on ObjC `dealloc`.
+pub def objcSetAssocPinned(obj: Ptr, key: Ptr, handle: GCHandle a): Void =
+    c_objc_set_assoc_handle(obj, key, gcHandleRaw(handle))
+
+/// Pin `val` into a typed `GCHandle a` and attach it to `obj` so it is automatically unpinned on ObjC `dealloc`.
+pub def objcAttachPinned(obj: Ptr, key: Ptr, val: a): GCHandle a = {
+    let h = gcPin(val);
+    c_objc_set_assoc_handle(obj, key, gcHandleRaw(h));
+    h
+}
+
+/// Retrieve an associated GC handle previously attached via `objcSetAssocHandle` or `objcSetAssocPinned` (0 if unset).
 pub def objcGetAssocHandle(obj: Ptr, key: Ptr): Int64 =
     c_objc_get_assoc_handle(obj, key)
 
@@ -179,23 +195,23 @@ def __gsBlkTramp1Bool(h: Int64, a0: Int): Void = {
 
 /// Create a heap-allocated Objective-C Block (`void (^)(void)`) backed by a Geisha closure.
 pub def objcBlock0(cb: () -> Void): ForeignPtr =
-    c_block_new_0(cFnPtr(__gsBlkTramp0), gcHandleNew(cb))
+    c_block_new_0(cFnPtrRaw(cFnPtrTyped(__gsBlkTramp0)), gcHandleRaw(gcPin(cb)))
 
 /// Create a heap-allocated Objective-C Block (`void (^)(id)`) backed by a Geisha closure.
 pub def objcBlock1Ptr(cb: Ptr -> Void): ForeignPtr =
-    c_block_new_1p(cFnPtr(__gsBlkTramp1Ptr), gcHandleNew(cb))
+    c_block_new_1p(cFnPtrRaw(cFnPtrTyped(__gsBlkTramp1Ptr)), gcHandleRaw(gcPin(cb)))
 
 /// Create a heap-allocated Objective-C Block (`void (^)(id, id)` — e.g. ScreenCaptureKit / Speech completion handlers).
 pub def objcBlock2Ptr(cb: (Ptr, Ptr) -> Void): ForeignPtr =
-    c_block_new_2p(cFnPtr(__gsBlkTramp2Ptr), gcHandleNew(cb))
+    c_block_new_2p(cFnPtrRaw(cFnPtrTyped(__gsBlkTramp2Ptr)), gcHandleRaw(gcPin(cb)))
 
 /// Create a heap-allocated Objective-C Block (`void (^)(int64_t)`) backed by a Geisha closure.
 pub def objcBlock1I64(cb: Int64 -> Void): ForeignPtr =
-    c_block_new_1i64(cFnPtr(__gsBlkTramp1I64), gcHandleNew(cb))
+    c_block_new_1i64(cFnPtrRaw(cFnPtrTyped(__gsBlkTramp1I64)), gcHandleRaw(gcPin(cb)))
 
 /// Create a heap-allocated Objective-C Block (`void (^)(BOOL)` — e.g. UIView animation completion).
 pub def objcBlock1Bool(cb: Bool -> Void): ForeignPtr =
-    c_block_new_1b(cFnPtr(__gsBlkTramp1Bool), gcHandleNew(cb))
+    c_block_new_1b(cFnPtrRaw(cFnPtrTyped(__gsBlkTramp1Bool)), gcHandleRaw(gcPin(cb)))
 
 /// Create a custom-signature Objective-C Block with a user `cFnPtr` invoke function taking `(blockPtr: Ptr, ...)`.
 pub def objcBlockCustom(customInvoke: Ptr, handle: Int64): ForeignPtr =

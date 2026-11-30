@@ -6,11 +6,12 @@ use std.str.intToStr
 use sys.io.eprintLn
 use sys.proc.exit
 
+use sys.ffi.gcTryDeref
 use objc.{
     objcClass, objcSel, idAdopt, idAdoptOpt, idRetainOpt, idForeignPtr, withAutoreleasePool,
     nsString, fromNSString, fromNSStringPtr,
-    objcAllocateClass, objcAddMethod, objcRegisterClass,
-    objcSetAssocHandle, objcGetAssocHandle,
+    objcAllocateClass, objcAddMethodTyped, objcRegisterClass,
+    objcAttachPinned, objcGetAssocHandle,
     objcBlock0,
     msgSend0, msgSendInt0
 }
@@ -37,7 +38,8 @@ def customComputeImp(self: Ptr, _cmd: Ptr): Int = {
 extern init def registerSpecClass(): Void = {
     let cls = objcAllocateClass("NSObject", "GeishaObjcSpecClass");
     if (!ptrIsNull(cls)) {
-        let _ = objcAddMethod(cls, "computeValue", cFnPtr(customComputeImp), "i@:");
+        let imp = cFnPtrTyped(customComputeImp);
+        let _ = objcAddMethodTyped(cls, "computeValue", imp, objcMethodEncoding(imp));
         objcRegisterClass(cls)
     } else ()
 }
@@ -65,15 +67,17 @@ def runAll(): Result Void String = withAutoreleasePool(() -> {
     assertTrue("CGRect NSValue round-trip (got " + intToStr(rectSum) + ")", rectSum == 346)?;
     printLn("  [PASS] CGRect HFA objc_msgSend via Foundation NSValue");
 
-    // 3. Dynamic ObjC subclass registered in `extern init` + associated GC handle
+    // 3. Dynamic ObjC subclass registered in `extern init` + associated typed GCHandle
     let testCls = objcClass("GeishaObjcSpecClass");
     let raw = msgSend0(msgSend0(testCls, objcSel("alloc")), objcSel("init"));
     let st = cellNew(32);
-    objcSetAssocHandle(raw, gAssocKey, gcHandleNew(st));
+    let pinnedH = objcAttachPinned(raw, gAssocKey, st);
+    let liveBefore = match gcTryDeref(pinnedH) { Some(c) -> cellGet(c) == 32, None -> false };
+    assertTrue("gcTryDeref live before computeValue", liveBefore)?;
     let v = msgSendInt0(raw, objcSel("computeValue"));
     let _ = idAdopt(raw);
-    assertTrue("dynamic ObjC subclass + assoc GC handle (got " + intToStr(v) + ")", v == 42)?;
-    printLn("  [PASS] extern init dynamic ObjC subclass + auto-releasing associated GC handle");
+    assertTrue("dynamic ObjC subclass + assoc typed GCHandle (got " + intToStr(v) + ")", v == 42)?;
+    printLn("  [PASS] extern init dynamic ObjC subclass + auto-releasing typed GCHandle");
 
     // 4. Apple Objective-C Block executed via libdispatch `dispatch_sync`
     let blkCounter = cellNew(0);

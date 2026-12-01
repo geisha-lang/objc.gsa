@@ -89,12 +89,14 @@ jobs:
           codesign        = "-"
           EOF
           cat > "$IOS_SMOKE/src/main.gsa" << 'EOF'
+          use std.option.{Some, None}
           use objc.{withAutoreleasePool, nsString, fromNSString, objcAllocateClass, objcRegisterClass}
 
-          extern init def regSmokeCtrl(): Void = {
-              let cls = objcAllocateClass("UIInputViewController", "ObjcSmokeExtCtrl");
-              if (!ptrIsNull(cls)) objcRegisterClass(cls) else ()
-          }
+          extern init def regSmokeCtrl(): Void =
+              match objcAllocateClass("UIInputViewController", "ObjcSmokeExtCtrl") {
+                  Some(cls) -> objcRegisterClass(cls),
+                  None -> (),
+              }
 
           pub def pingIos(): String = withAutoreleasePool(() -> fromNSString(nsString("ios-ok")))
           EOF

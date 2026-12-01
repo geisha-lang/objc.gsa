@@ -17,8 +17,9 @@ pub data NSObject { NSObjectTag }
 pub data NSString { NSStringTag }
 
 extern "objc_getClass" def c_objc_getClass(name: String): Ptr
+extern "objc_getClass" def c_objc_getClassOpt(name: String): Option Ptr
 extern "sel_registerName" def c_sel_registerName(name: String): Ptr
-extern "objc_allocateClassPair" def c_objc_allocateClassPair(superCls: Ptr, name: String, extraBytes: Int64): Ptr
+extern "objc_allocateClassPair" def c_objc_allocateClassPair(superCls: Ptr, name: String, extraBytes: Int64): Option Ptr
 extern "class_addMethod" def c_class_addMethod(cls: Ptr, sel: Ptr, imp: Ptr, types: String): Bool
 extern "objc_registerClassPair" def c_objc_registerClassPair(cls: Ptr): Void
 extern "objc_retain" def c_objc_retain(obj: Ptr): Ptr
@@ -29,7 +30,7 @@ extern "gs_objc_autorelease_pop" def c_autorelease_pop(pool: Ptr): Void
 extern noalloc "gs_objc_retain_foreign" def c_objc_retain_foreign(obj: Ptr, extBytes: Int64): ForeignPtr
 extern noalloc "gs_objc_adopt_foreign" def c_objc_adopt_foreign(obj: Ptr, extBytes: Int64): ForeignPtr
 extern "gs_objc_nsstring_from_utf8" def c_nsstring_from_utf8(utf8: String): Ptr
-extern "gs_objc_nsstring_to_utf8" def c_nsstring_to_utf8(nsstr: ScopedPtr): Ptr
+extern "gs_objc_nsstring_to_utf8" def c_nsstring_to_utf8(nsstr: ScopedPtr): Option Ptr
 extern "gs_objc_add_protocol" def c_objc_add_protocol(cls: Ptr, protoName: String): Int
 extern "gs_objc_set_associated_handle" def c_objc_set_assoc_handle(obj: Ptr, key: Ptr, handle: Int64): Void
 extern "gs_objc_get_associated_handle" def c_objc_get_assoc_handle(obj: Ptr, key: Ptr): Int64
@@ -86,13 +87,17 @@ pub def idAdopt(raw: Ptr): Id a = Id(c_objc_adopt_foreign(raw, intToI64(64)))
 /// Adopt an owned Objective-C object with explicit external memory accounting (bytes).
 pub def idAdoptBytes(raw: Ptr, extBytes: Int64): Id a = Id(c_objc_adopt_foreign(raw, extBytes))
 
-/// Retain a nullable raw Objective-C pointer into `Option (Id a)`.
-pub verified def idRetainOpt(raw: Ptr): Option (Id a) =
-    if (ptrIsNull(raw)) None else Some(idRetain(raw))
+/// Retain a nullable raw Objective-C pointer (`Option Ptr`) into `Option (Id a)`.
+pub verified def idRetainOpt(raw: Option Ptr): Option (Id a) = match raw {
+    None -> None,
+    Some(p) -> Some(idRetain(p)),
+}
 
-/// Adopt a nullable owned Objective-C pointer into `Option (Id a)`.
-pub verified def idAdoptOpt(raw: Ptr): Option (Id a) =
-    if (ptrIsNull(raw)) None else Some(idAdopt(raw))
+/// Adopt a nullable owned Objective-C pointer (`Option Ptr`) into `Option (Id a)`.
+pub verified def idAdoptOpt(raw: Option Ptr): Option (Id a) = match raw {
+    None -> None,
+    Some(p) -> Some(idAdopt(p)),
+}
 
 /// Extract the underlying `ForeignPtr` from an `Id a`.
 pub verified def idForeignPtr(obj: Id a): ForeignPtr = match obj {
@@ -117,21 +122,24 @@ pub def nsString(s: String): Id NSString = idAdopt(c_nsstring_from_utf8(s))
 
 /// Copy a GC-managed `NSString` into a Geisha UTF-8 `String`.
 pub def fromNSString(s: Id NSString): String =
-    withId(s, (p) -> {
-        let cstr = c_nsstring_to_utf8(p);
-        if (ptrIsNull(cstr)) "" else ptrToString(cstr)
+    withId(s, (p) -> match c_nsstring_to_utf8(p) {
+        None -> "",
+        Some(cstr) -> ptrToString(cstr),
     })
 
-/// Copy a raw `NSString *` pointer into a Geisha UTF-8 `String`.
-pub verified def fromNSStringPtr(raw: Ptr): String =
-    if (ptrIsNull(raw)) "" else fromNSString(idRetain(raw))
+/// Copy a nullable raw `NSString *` pointer (`Option Ptr`) into a Geisha UTF-8 `String`.
+pub verified def fromNSStringPtr(raw: Option Ptr): String = match raw {
+    None -> "",
+    Some(p) -> fromNSString(idRetain(p)),
+}
 
 /// Allocate a new Objective-C subclass of `superName` named `className`.
-pub def objcAllocateClass(superName: String, className: String): Ptr = {
-    let sup = c_objc_getClass(superName);
-    if (ptrIsNull(sup)) ptrNull()
-    else c_objc_allocateClassPair(sup, className, intToI64(0))
-}
+/// Returns `None` if `superName` does not exist or `className` is already registered.
+pub def objcAllocateClass(superName: String, className: String): Option Ptr =
+    match c_objc_getClassOpt(superName) {
+        None -> None,
+        Some(sup) -> c_objc_allocateClassPair(sup, className, intToI64(0)),
+    }
 
 /// Add a method implementation (`imp` from `cFnPtr`) with ObjC type encoding `typeEnc` (e.g. `"v@:@"`).
 pub def objcAddMethod(cls: Ptr, selName: String, imp: Ptr, typeEnc: String): Bool =

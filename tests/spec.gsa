@@ -35,14 +35,15 @@ def customComputeImp(self: Ptr, _cmd: Ptr): Int = {
     cellGet(cell)
 }
 
-extern init def registerSpecClass(): Void = {
-    let cls = objcAllocateClass("NSObject", "GeishaObjcSpecClass");
-    if (!ptrIsNull(cls)) {
-        let imp = cFnPtrTyped(customComputeImp);
-        let _ = objcAddMethodTyped(cls, "computeValue", imp, objcMethodEncoding(imp));
-        objcRegisterClass(cls)
-    } else ()
-}
+extern init def registerSpecClass(): Void =
+    match objcAllocateClass("NSObject", "GeishaObjcSpecClass") {
+        Some(cls) -> {
+            let imp = cFnPtrTyped(customComputeImp);
+            let _ = objcAddMethodTyped(cls, "computeValue", imp, objcMethodEncoding(imp));
+            objcRegisterClass(cls)
+        },
+        None -> (),
+    }
 
 def assertTrue(label: String, ok: Bool): Result Void String =
     if (ok) Ok(()) else Err("ASSERT FAILED: " + label)
@@ -52,10 +53,10 @@ def runAll(): Result Void String = withAutoreleasePool(() -> {
     let ns = nsString("句序-Slate-Talus");
     let _ = idForeignPtr(ns);
     assertTrue("NSString CJK round-trip", fromNSString(ns) == "句序-Slate-Talus")?;
-    assertTrue("fromNSStringPtr(null) is empty", fromNSStringPtr(ptrNull()) == "")?;
-    let nullRetain = match idRetainOpt(ptrNull()) { None -> true, Some(_) -> false };
-    let nullAdopt = match idAdoptOpt(ptrNull()) { None -> true, Some(_) -> false };
-    assertTrue("idRetainOpt/idAdoptOpt(null) are None", nullRetain && nullAdopt)?;
+    assertTrue("fromNSStringPtr(None) is empty", fromNSStringPtr(None) == "")?;
+    let nullRetain = match idRetainOpt(None) { None -> true, Some(_) -> false };
+    let nullAdopt = match idAdoptOpt(None) { None -> true, Some(_) -> false };
+    assertTrue("idRetainOpt/idAdoptOpt(None) are None", nullRetain && nullAdopt)?;
     printLn("  [PASS] NSString UTF-8 / CJK round-trip + nullable Id helpers");
 
     // 2. CGRect HFA pass & return through Apple Foundation `NSValue`

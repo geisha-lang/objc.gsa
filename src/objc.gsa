@@ -31,7 +31,8 @@ extern noalloc "gs_objc_retain_foreign" def c_objc_retain_foreign(obj: Ptr, extB
 extern noalloc "gs_objc_adopt_foreign" def c_objc_adopt_foreign(obj: Ptr, extBytes: Int64): ForeignPtr
 extern "gs_objc_nsstring_from_utf8" def c_nsstring_from_utf8(utf8: String): Ptr
 extern "gs_objc_nsstring_to_utf8" def c_nsstring_to_utf8(nsstr: ScopedPtr): Option Ptr
-extern "gs_objc_add_protocol" def c_objc_add_protocol(cls: Ptr, protoName: String): Int
+extern "gs_objc_add_protocol" def c_raw_objc_add_protocol(cls: Ptr, protoName: String): Int32
+def c_objc_add_protocol(cls: Ptr, protoName: String): Int = i32ToInt(c_raw_objc_add_protocol(cls, protoName))
 extern "gs_objc_set_associated_handle" def c_objc_set_assoc_handle(obj: Ptr, key: Ptr, handle: Int64): Void
 extern "gs_objc_get_associated_handle" def c_objc_get_assoc_handle(obj: Ptr, key: Ptr): Int64
 
@@ -47,21 +48,24 @@ extern "objc_msgSend" def c_msgSend0(obj: Ptr, sel: Ptr): Ptr
 extern "objc_msgSend" def c_msgSend1Ptr(obj: Ptr, sel: Ptr, a0: Ptr): Ptr
 extern "objc_msgSend" def c_msgSend2Ptr(obj: Ptr, sel: Ptr, a0: Ptr, a1: Ptr): Ptr
 extern "objc_msgSend" def c_msgSend3Ptr(obj: Ptr, sel: Ptr, a0: Ptr, a1: Ptr, a2: Ptr): Ptr
-extern "objc_msgSend" def c_msgSend1Int(obj: Ptr, sel: Ptr, a0: Int): Ptr
+extern "objc_msgSend" def c_raw_msgSend1Int(obj: Ptr, sel: Ptr, a0: Int32): Ptr
 extern "objc_msgSend" def c_msgSend1I64(obj: Ptr, sel: Ptr, a0: Int64): Ptr
 extern "objc_msgSend" def c_msgSend1Float(obj: Ptr, sel: Ptr, a0: Float): Ptr
 extern "objc_msgSend" def c_msgSend1Bool(obj: Ptr, sel: Ptr, a0: Bool): Ptr
 extern "objc_msgSend" def c_msgSendVoid0(obj: Ptr, sel: Ptr): Void
 extern "objc_msgSend" def c_msgSendVoid1Ptr(obj: Ptr, sel: Ptr, a0: Ptr): Void
 extern "objc_msgSend" def c_msgSendVoid2Ptr(obj: Ptr, sel: Ptr, a0: Ptr, a1: Ptr): Void
-extern "objc_msgSend" def c_msgSendVoid1Int(obj: Ptr, sel: Ptr, a0: Int): Void
+extern "objc_msgSend" def c_raw_msgSendVoid1Int(obj: Ptr, sel: Ptr, a0: Int32): Void
 extern "objc_msgSend" def c_msgSendVoid1I64(obj: Ptr, sel: Ptr, a0: Int64): Void
 extern "objc_msgSend" def c_msgSendVoid1Bool(obj: Ptr, sel: Ptr, a0: Bool): Void
 extern "objc_msgSend" def c_msgSendVoid1Float(obj: Ptr, sel: Ptr, a0: Float): Void
 extern "objc_msgSend" def c_msgSendBool0(obj: Ptr, sel: Ptr): Bool
-extern "objc_msgSend" def c_msgSendInt0(obj: Ptr, sel: Ptr): Int
+extern "objc_msgSend" def c_raw_msgSendInt0(obj: Ptr, sel: Ptr): Int32
 extern "objc_msgSend" def c_msgSendI64_0(obj: Ptr, sel: Ptr): Int64
 extern "objc_msgSend" def c_msgSendFloat0(obj: Ptr, sel: Ptr): Float
+def c_msgSend1Int(obj: Ptr, sel: Ptr, a0: Int): Ptr = c_raw_msgSend1Int(obj, sel, intToI32(a0))
+def c_msgSendVoid1Int(obj: Ptr, sel: Ptr, a0: Int): Void = c_raw_msgSendVoid1Int(obj, sel, intToI32(a0))
+def c_msgSendInt0(obj: Ptr, sel: Ptr): Int = i32ToInt(c_raw_msgSendInt0(obj, sel))
 
 /// Look up an Objective-C `Class` pointer by name (e.g. `"NSWindow"`, `"UIView"`).
 pub def objcClass(name: String): Ptr = c_objc_getClass(name)

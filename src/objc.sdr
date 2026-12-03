@@ -7,7 +7,7 @@
 use std.option.{Option, Some, None}
 
 /// Phantom-typed, GC-managed Objective-C object handle.
-/// Automatically calls `objc_release` when collected by Geisha's GC.
+/// Automatically calls `objc_release` when collected by Sidra's GC.
 pub data Id a (ForeignPtr)
 
 /// Phantom marker for `NSObject`.
@@ -25,24 +25,25 @@ extern "objc_registerClassPair" def c_objc_registerClassPair(cls: Ptr): Void
 extern "objc_retain" def c_objc_retain(obj: Ptr): Ptr
 extern "objc_release" def c_objc_release(obj: Ptr): Void
 
-extern "gs_objc_autorelease_push" def c_autorelease_push(): Ptr
-extern "gs_objc_autorelease_pop" def c_autorelease_pop(pool: Ptr): Void
-extern noalloc "gs_objc_retain_foreign" def c_objc_retain_foreign(obj: Ptr, extBytes: Int64): ForeignPtr
-extern noalloc "gs_objc_adopt_foreign" def c_objc_adopt_foreign(obj: Ptr, extBytes: Int64): ForeignPtr
-extern "gs_objc_nsstring_from_utf8" def c_nsstring_from_utf8(utf8: String): Ptr
-extern "gs_objc_nsstring_to_utf8" def c_nsstring_to_utf8(nsstr: ScopedPtr): Option Ptr
-extern "gs_objc_add_protocol" def c_raw_objc_add_protocol(cls: Ptr, protoName: String): Int32
+extern "sdr_objc_autorelease_push" def c_autorelease_push(): Ptr
+extern "sdr_objc_autorelease_pop" def c_autorelease_pop(pool: Ptr): Void
+extern noalloc "sdr_objc_retain_foreign" def c_objc_retain_foreign(obj: Ptr, extBytes: Int64): ForeignPtr
+extern noalloc "sdr_objc_adopt_foreign" def c_objc_adopt_foreign(obj: Ptr, extBytes: Int64): ForeignPtr
+extern "sdr_objc_nsstring_from_utf8" def c_nsstring_from_utf8(utf8: String): Ptr
+extern "sdr_objc_nsstring_to_utf8" def c_nsstring_to_utf8(nsstr: ScopedPtr): Option Ptr
+extern "sdr_objc_add_protocol" def c_raw_objc_add_protocol(cls: Ptr, protoName: String): Int32
 def c_objc_add_protocol(cls: Ptr, protoName: String): Int = i32ToInt(c_raw_objc_add_protocol(cls, protoName))
-extern "gs_objc_set_associated_handle" def c_objc_set_assoc_handle(obj: Ptr, key: Ptr, handle: Int64): Void
-extern "gs_objc_get_associated_handle" def c_objc_get_assoc_handle(obj: Ptr, key: Ptr): Int64
+extern "sdr_objc_set_associated_handle" def c_objc_set_assoc_handle(obj: Ptr, key: Ptr, handle: Int64): Void
+extern "sdr_objc_get_associated_handle" def c_objc_get_assoc_handle(obj: Ptr, key: Ptr): Int64
+extern "sdr_objc_get_associated_handle" def c_objc_get_assoc_pinned(obj: Ptr, key: Ptr): GCHandle a
 
-extern noalloc "gs_objc_block_new_0" def c_block_new_0(tramp: Ptr, handle: Int64): ForeignPtr
-extern noalloc "gs_objc_block_new_1p" def c_block_new_1p(tramp: Ptr, handle: Int64): ForeignPtr
-extern noalloc "gs_objc_block_new_2p" def c_block_new_2p(tramp: Ptr, handle: Int64): ForeignPtr
-extern noalloc "gs_objc_block_new_1i64" def c_block_new_1i64(tramp: Ptr, handle: Int64): ForeignPtr
-extern noalloc "gs_objc_block_new_1b" def c_block_new_1b(tramp: Ptr, handle: Int64): ForeignPtr
-extern noalloc "gs_objc_block_new_custom" def c_block_new_custom(customInvoke: Ptr, handle: Int64): ForeignPtr
-extern noalloc "gs_objc_block_get_handle" def c_block_get_handle(blk: Ptr): Int64
+extern noalloc "sdr_objc_block_new_0" def c_block_new_0(tramp: Ptr, handle: Int64): ForeignPtr
+extern noalloc "sdr_objc_block_new_1p" def c_block_new_1p(tramp: Ptr, handle: Int64): ForeignPtr
+extern noalloc "sdr_objc_block_new_2p" def c_block_new_2p(tramp: Ptr, handle: Int64): ForeignPtr
+extern noalloc "sdr_objc_block_new_1i64" def c_block_new_1i64(tramp: Ptr, handle: Int64): ForeignPtr
+extern noalloc "sdr_objc_block_new_1b" def c_block_new_1b(tramp: Ptr, handle: Int64): ForeignPtr
+extern noalloc "sdr_objc_block_new_custom" def c_block_new_custom(customInvoke: Ptr, handle: Int64): ForeignPtr
+extern noalloc "sdr_objc_block_get_handle" def c_block_get_handle(blk: Ptr): Int64
 
 extern "objc_msgSend" def c_msgSend0(obj: Ptr, sel: Ptr): Ptr
 extern "objc_msgSend" def c_msgSend1Ptr(obj: Ptr, sel: Ptr, a0: Ptr): Ptr
@@ -121,17 +122,17 @@ pub def withAutoreleasePool(f: () -> r): r = {
     res
 }
 
-/// Create a GC-managed `NSString` from a Geisha UTF-8 `String`.
+/// Create a GC-managed `NSString` from a Sidra UTF-8 `String`.
 pub def nsString(s: String): Id NSString = idAdopt(c_nsstring_from_utf8(s))
 
-/// Copy a GC-managed `NSString` into a Geisha UTF-8 `String`.
+/// Copy a GC-managed `NSString` into a Sidra UTF-8 `String`.
 pub def fromNSString(s: Id NSString): String =
     withId(s, (p) -> match c_nsstring_to_utf8(p) {
         None -> "",
         Some(cstr) -> ptrToString(cstr),
     })
 
-/// Copy a nullable raw `NSString *` pointer (`Option Ptr`) into a Geisha UTF-8 `String`.
+/// Copy a nullable raw `NSString *` pointer (`Option Ptr`) into a Sidra UTF-8 `String`.
 pub verified def fromNSStringPtr(raw: Option Ptr): String = match raw {
     None -> "",
     Some(p) -> fromNSString(idRetain(p)),
@@ -180,50 +181,54 @@ pub def objcAttachPinned(obj: Ptr, key: Ptr, val: a): GCHandle a = {
 pub def objcGetAssocHandle(obj: Ptr, key: Ptr): Int64 =
     c_objc_get_assoc_handle(obj, key)
 
-def __gsBlkTramp0(h: Int64): Void = {
-    let f: () -> Void = gcHandleGet(h);
+/// Safely dereference an associated pinned Sidra value attached via `objcSetAssocPinned` or `objcAttachPinned`.
+pub def objcGetAssocPinned(obj: Ptr, key: Ptr): Option a =
+    sys.gc.tryDeref(c_objc_get_assoc_pinned(obj, key))
+
+def __sdrBlkTramp0(h: GCHandle (() -> Void)): Void = {
+    let f = sys.gc.deref(h);
     f()
 }
 
-def __gsBlkTramp1Ptr(h: Int64, a0: Ptr): Void = {
-    let f: Ptr -> Void = gcHandleGet(h);
+def __sdrBlkTramp1Ptr(h: GCHandle (Ptr -> Void), a0: Ptr): Void = {
+    let f = sys.gc.deref(h);
     f(a0)
 }
 
-def __gsBlkTramp2Ptr(h: Int64, a0: Ptr, a1: Ptr): Void = {
-    let f: (Ptr, Ptr) -> Void = gcHandleGet(h);
+def __sdrBlkTramp2Ptr(h: GCHandle ((Ptr, Ptr) -> Void), a0: Ptr, a1: Ptr): Void = {
+    let f = sys.gc.deref(h);
     f(a0, a1)
 }
 
-def __gsBlkTramp1I64(h: Int64, a0: Int64): Void = {
-    let f: Int64 -> Void = gcHandleGet(h);
+def __sdrBlkTramp1I64(h: GCHandle (Int64 -> Void), a0: Int64): Void = {
+    let f = sys.gc.deref(h);
     f(a0)
 }
 
-def __gsBlkTramp1Bool(h: Int64, a0: Int): Void = {
-    let f: Bool -> Void = gcHandleGet(h);
+def __sdrBlkTramp1Bool(h: GCHandle (Bool -> Void), a0: Int): Void = {
+    let f = sys.gc.deref(h);
     f(a0 != 0)
 }
 
-/// Create a heap-allocated Objective-C Block (`void (^)(void)`) backed by a Geisha closure.
+/// Create a heap-allocated Objective-C Block (`void (^)(void)`) backed by a Sidra closure.
 pub def objcBlock0(cb: () -> Void): ForeignPtr =
-    c_block_new_0(cFnPtrRaw(cFnPtrTyped(__gsBlkTramp0)), gcHandleRaw(gcPin(cb)))
+    c_block_new_0(cFnPtrRaw(cFnPtrTyped(__sdrBlkTramp0)), gcHandleRaw(gcPin(cb)))
 
-/// Create a heap-allocated Objective-C Block (`void (^)(id)`) backed by a Geisha closure.
+/// Create a heap-allocated Objective-C Block (`void (^)(id)`) backed by a Sidra closure.
 pub def objcBlock1Ptr(cb: Ptr -> Void): ForeignPtr =
-    c_block_new_1p(cFnPtrRaw(cFnPtrTyped(__gsBlkTramp1Ptr)), gcHandleRaw(gcPin(cb)))
+    c_block_new_1p(cFnPtrRaw(cFnPtrTyped(__sdrBlkTramp1Ptr)), gcHandleRaw(gcPin(cb)))
 
 /// Create a heap-allocated Objective-C Block (`void (^)(id, id)` — e.g. ScreenCaptureKit / Speech completion handlers).
 pub def objcBlock2Ptr(cb: (Ptr, Ptr) -> Void): ForeignPtr =
-    c_block_new_2p(cFnPtrRaw(cFnPtrTyped(__gsBlkTramp2Ptr)), gcHandleRaw(gcPin(cb)))
+    c_block_new_2p(cFnPtrRaw(cFnPtrTyped(__sdrBlkTramp2Ptr)), gcHandleRaw(gcPin(cb)))
 
-/// Create a heap-allocated Objective-C Block (`void (^)(int64_t)`) backed by a Geisha closure.
+/// Create a heap-allocated Objective-C Block (`void (^)(int64_t)`) backed by a Sidra closure.
 pub def objcBlock1I64(cb: Int64 -> Void): ForeignPtr =
-    c_block_new_1i64(cFnPtrRaw(cFnPtrTyped(__gsBlkTramp1I64)), gcHandleRaw(gcPin(cb)))
+    c_block_new_1i64(cFnPtrRaw(cFnPtrTyped(__sdrBlkTramp1I64)), gcHandleRaw(gcPin(cb)))
 
 /// Create a heap-allocated Objective-C Block (`void (^)(BOOL)` — e.g. UIView animation completion).
 pub def objcBlock1Bool(cb: Bool -> Void): ForeignPtr =
-    c_block_new_1b(cFnPtrRaw(cFnPtrTyped(__gsBlkTramp1Bool)), gcHandleRaw(gcPin(cb)))
+    c_block_new_1b(cFnPtrRaw(cFnPtrTyped(__sdrBlkTramp1Bool)), gcHandleRaw(gcPin(cb)))
 
 /// Create a custom-signature Objective-C Block with a user `cFnPtr` invoke function taking `(blockPtr: Ptr, ...)`.
 pub def objcBlockCustom(customInvoke: Ptr, handle: Int64): ForeignPtr =

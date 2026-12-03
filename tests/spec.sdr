@@ -1,4 +1,4 @@
-// Verification suite for `objc.gsa` (`tests/spec.gsa`).
+// Verification suite for `objc.sdr` (`tests/spec.sdr`).
 
 use std.option.{Some, None}
 use std.result.{Result, Ok, Err}
@@ -11,7 +11,7 @@ use objc.{
     objcClass, objcSel, idAdopt, idAdoptOpt, idRetainOpt, idForeignPtr, withAutoreleasePool,
     nsString, fromNSString, fromNSStringPtr,
     objcAllocateClass, objcAddMethodTyped, objcRegisterClass,
-    objcAttachPinned, objcGetAssocHandle,
+    objcAttachPinned, objcGetAssocHandle, objcGetAssocPinned,
     objcBlock0,
     msgSend0, msgSendInt0
 }
@@ -29,14 +29,17 @@ def gAssocKey: Ptr = ptrAllocBytes(8)
 
 def customComputeImp(self: Ptr, _cmd: Ptr): Int = {
     let _ = _cmd;
-    let h = objcGetAssocHandle(self, gAssocKey);
-    let cell: Cell Int = gcHandleGet(h);
-    cellSet(cell, cellGet(cell) + 10);
-    cellGet(cell)
+    match objcGetAssocPinned(self, gAssocKey) {
+        Some(c) -> {
+            c <- @c + 10;
+            @c
+        },
+        None -> -1,
+    }
 }
 
 extern init def registerSpecClass(): Void =
-    match objcAllocateClass("NSObject", "GeishaObjcSpecClass") {
+    match objcAllocateClass("NSObject", "SidraObjcSpecClass") {
         Some(cls) -> {
             let imp = cFnPtrTyped(customComputeImp);
             let _ = objcAddMethodTyped(cls, "computeValue", imp, objcMethodEncoding(imp));
@@ -69,7 +72,7 @@ def runAll(): Result Void String = withAutoreleasePool(() -> {
     printLn("  [PASS] CGRect HFA objc_msgSend via Foundation NSValue");
 
     // 3. Dynamic ObjC subclass registered in `extern init` + associated typed GCHandle
-    let testCls = objcClass("GeishaObjcSpecClass");
+    let testCls = objcClass("SidraObjcSpecClass");
     let raw = msgSend0(msgSend0(testCls, objcSel("alloc")), objcSel("init"));
     let st = cellNew(32);
     let pinnedH = objcAttachPinned(raw, gAssocKey, st);
@@ -92,9 +95,9 @@ def runAll(): Result Void String = withAutoreleasePool(() -> {
 })
 
 def main(): Void = {
-    printLn("Running objc.gsa test suite...");
+    printLn("Running objc.sdr test suite...");
     match runAll() {
-        Ok(_) -> printLn("objc.gsa: all tests passed!"),
+        Ok(_) -> printLn("objc.sdr: all tests passed!"),
         Err(e) -> { eprintLn("FAIL: " + e); exit(1) },
     }
 }

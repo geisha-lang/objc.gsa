@@ -4,10 +4,11 @@ Native Objective-C Runtime & Apple Blocks ABI bridge for Sidra (`macOS` / `iOS` 
 
 ## Features
 
-- **GC-managed Objective-C objects**: `Id a`, `idRetain`, `idAdopt`, `withId`, `withAutoreleasePool`
-- **`NSString` bridging**: `nsString`, `fromNSString`, `fromNSStringPtr`
-- **Dynamic ObjC subclassing & delegates**: `objcAllocateClass`, `objcAddMethod`, `objcAddProtocol`, `objcRegisterClass` (pair with `extern init` and `cFnPtr` to register `NSApplicationDelegate`, `UIInputViewController`, `IMKInputController`, etc. before `main`)
-- **Auto-releasing associated GC handles**: `objcSetAssocHandle`, `objcGetAssocHandle` (releases the Sidra GC root automatically when ObjC `dealloc` runs)
+- **GC-managed Objective-C objects**: `Id a`, `WeakId a`, `idRetain`, `idAdopt`, `weakId`, `weakIdLoad`, `withWeakId`, `withId`, `withAutoreleasePool`
+- **`NSString` & `NSData` bridging**: `nsString`, `fromNSString`, `fromNSStringPtr`, `idAdoptData`, `idRetainData`, `fromNSDataUtf8` (with true external byte accounting for Sidra's GC)
+- **Managed GCD queues**: `DispatchQueue`, `dispatchQueueSerial` (`DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM` + GC-managed `dispatch_release`), `dispatchMainAsync`, `dispatchMainAfterMs`, `dispatchAsync`, `dispatchSync` (each task wrapped in `@autoreleasepool`)
+- **Dynamic ObjC subclassing & delegates**: `objcAllocateClass`, `objcAddMethod`, `objcAddProtocol`, `objcRegisterClass` (pair with `extern init` and `sys.ffi.fnPtrTyped` to register `NSApplicationDelegate`, `UIInputViewController`, `IMKInputController`, etc. before `main`)
+- **Auto-releasing associated GC handles**: `objcSetAssocHandle`, `objcClearAssocHandle`, `objcSetAssocPinned`, `objcAttachPinned`, `objcGetAssocHandle`, `objcGetAssocPinned` (releases the Sidra GC root automatically when ObjC `dealloc` runs)
 - **Apple Objective-C Blocks ABI**: `objcBlock0`, `objcBlock1Ptr`, `objcBlock2Ptr`, `objcBlock1I64`, `objcBlock1Bool`, `objcBlockCustom` (refcounted `_Block_copy` / `_Block_release`, compatible with `libdispatch`, `AppKit`, `UIKit`, `ScreenCaptureKit`, `AVFoundation`, etc.)
 - **Typed `objc_msgSend` helpers**: `msgSend0`, `msgSend1Ptr`, `msgSendVoid1Ptr`, `msgSendInt0`, etc. (for custom `extern data` struct signatures like `CGRect`, declare your own `extern "objc_msgSend" def ...`)
 

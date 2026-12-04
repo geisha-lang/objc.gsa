@@ -275,9 +275,11 @@ pub concept ObjcFields a {
 /// - `Ptr`, `ScopedPtr`, and `Option Ptr` default to `"@"` (Objective-C object `id`); for `SEL`
 ///   (`":"`), `Class` (`"#"`), or opaque `void *` (`"^v"`), define a transparent newtype with a
 ///   custom `ObjcEncode` / `ObjcReturn` instance or pass an explicit encoding via `objcAddMethodTyped`.
-/// - `String` encodes as `"*"` (`const char *`); when passed to or returned from an IMP, the C
-///   pointer aliases Sidra's GC-managed string buffer, so callers retaining it beyond the immediate
-///   call must copy it (or bridge via `NSString`).
+/// - `String` encodes as `"*"` (`char *`; Objective-C `const char *` encodes as `"r*"`, which can
+///   be supplied explicitly via `objcAddMethodTyped` if required). Incoming C strings passed into
+///   an IMP are copied into a newly allocated Sidra `String`; returning a `String` from an IMP
+///   exposes a pointer into Sidra's GC-managed string buffer, so callers retaining it beyond the
+///   immediate call must copy it (or bridge via `NSString`).
 /// - GC-boxed `ForeignPtr` wrappers (`Id a`, `WeakId a`, `DispatchQueue`) are intentionally
 ///   excluded because Objective-C `IMP` callbacks receive raw Objective-C `id` pointers rather
 ///   than Sidra GC `ForeignPtr` boxes; accept `Ptr` / `Option Ptr` at the callback boundary and
@@ -334,7 +336,7 @@ instance ObjcReturn Ptr { def objcEncodeReturn(_) = "@" }
 instance ObjcReturn (Option Ptr) { def objcEncodeReturn(_) = "@" }
 instance ObjcReturn (GCHandle a) { def objcEncodeReturn(_) = "q" }
 instance ObjcReturn (CFnPtr a) { def objcEncodeReturn(_) = "^?" }
-instance (KnownLabel l, ObjcFields a) => ObjcReturn (CStruct l a) {
+instance (KnownLabel l, NoScoped a, ObjcFields a) => ObjcReturn (CStruct l a) {
     def objcEncodeReturn(p) = "{" + labelName(proxyCStructLabel(p)) + "=" + objcEncodeFields(proxyCStruct(p)) + "}"
 }
 
@@ -464,7 +466,7 @@ instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode
 /// Derive the Objective-C runtime method type encoding string (e.g. `"v@:q"`) from any
 /// `(self, _cmd, ...)` function or `CFnPtr` using userland `ObjcEncode` / `ObjcReturn` / `ObjcMethodSig`.
 ///
-/// Unlike the removed compile-time `sys.objc.methodEncoding` intrinsic, this is a regular
+/// Unlike the legacy compile-time `sys.objc.methodEncoding` intrinsic, this is a regular
 /// call-by-value Sidra function and evaluates `fn` once; pass a `Proxy f` to
 /// `objcMethodEncodingProxy` if you need an encoding without evaluating an expression.
 pub def (ObjcMethodSig f) => objcMethodEncoding(fn: f): String =

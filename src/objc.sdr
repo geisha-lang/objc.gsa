@@ -5,6 +5,10 @@
 /// typechecking remains portable.
 
 use std.option.{Option, Some, None}
+use std.generic.{
+    Unit, Prod, Field, Datatype, Proxy,
+    labelName, proxyOf, proxyField, proxyDatatype, proxyDatatypeLabel, proxyProdL, proxyProdR
+}
 
 /// Phantom-typed, GC-managed Objective-C object handle.
 /// Automatically calls `objc_release` when collected by Sidra's GC.
@@ -238,10 +242,179 @@ pub def objcAllocateClass(superName: String, className: String): Option Ptr =
 pub def objcAddMethod(cls: Ptr, selName: String, imp: Ptr, typeEnc: String): Bool =
     c_class_addMethod(cls, c_sel_registerName(selName), imp, typeEnc)
 
-/// Add a typed method implementation (`imp` from `sys.ffi.fnPtrTyped`) with a compile-time derived
-/// Objective-C type encoding (`sys.objc.methodEncoding(imp)`).
+/// Add a typed method implementation (`imp` from `sys.ffi.fnPtrTyped`) with an explicit
+/// Objective-C type encoding string (e.g. `objcMethodEncoding(imp)`).
 pub def objcAddMethodTyped(cls: Ptr, selName: String, imp: CFnPtr a, typeEnc: String): Bool =
     c_class_addMethod(cls, c_sel_registerName(selName), sys.ffi.fnPtrRaw(imp), typeEnc)
+
+/// Objective-C runtime `@encode` type encoding (pure userland via `std.generic.Proxy`).
+///
+/// Derive automatically for any `extern data` C struct via `extern data CGPoint : ObjcEncode { ... }`
+/// or for transparent newtypes over raw C ABI types via `pub instance ObjcEncode MyHandle`.
+///
+/// Note: Only raw C ABI types (`Ptr`, `ScopedPtr`, `Option Ptr`, scalars, `String`, `GCHandle`,
+/// `CFnPtr`, and `extern data` C structs) implement `ObjcEncode`. GC-boxed `ForeignPtr` wrappers
+/// (`Id a`, `WeakId a`, `DispatchQueue`) are intentionally excluded because Objective-C `IMP`
+/// callbacks receive raw Objective-C `id` pointers rather than Sidra GC `ForeignPtr` boxes; accept
+/// `Ptr` / `Option Ptr` at the callback boundary and retain/adopt with `idRetain` / `idAdopt`.
+pub concept ObjcEncode a {
+    /// Compute the Objective-C runtime type encoding string for `a` (e.g. `"q"`, `"d"`, `"@"`, `"{CGPoint=dd}"`).
+    def objcEncode(p: Proxy a): String
+}
+
+instance ObjcEncode Void { def objcEncode(_) = "v" }
+instance ObjcEncode Bool { def objcEncode(_) = "B" }
+instance ObjcEncode Char { def objcEncode(_) = "c" }
+instance ObjcEncode Int32 { def objcEncode(_) = "i" }
+instance ObjcEncode Int { def objcEncode(_) = "q" }
+instance ObjcEncode Float32 { def objcEncode(_) = "f" }
+instance ObjcEncode Float { def objcEncode(_) = "d" }
+instance ObjcEncode String { def objcEncode(_) = "*" }
+instance ObjcEncode Ptr { def objcEncode(_) = "@" }
+instance ObjcEncode ScopedPtr { def objcEncode(_) = "@" }
+instance ObjcEncode (Option Ptr) { def objcEncode(_) = "@" }
+instance ObjcEncode (GCHandle a) { def objcEncode(_) = "q" }
+instance ObjcEncode (CFnPtr a) { def objcEncode(_) = "^?" }
+instance ObjcEncode Unit { def objcEncode(_) = "" }
+instance (ObjcEncode a) => ObjcEncode (Field l a) { def objcEncode(p) = objcEncode(proxyField(p)) }
+instance (ObjcEncode a, ObjcEncode b) => ObjcEncode (Prod a b) {
+    def objcEncode(p) = objcEncode(proxyProdL(p)) + objcEncode(proxyProdR(p))
+}
+instance (KnownLabel l, ObjcEncode a) => ObjcEncode (Datatype l a) {
+    def objcEncode(p) = "{" + labelName(proxyDatatypeLabel(p)) + "=" + objcEncode(proxyDatatype(p)) + "}"
+}
+
+/// Marker concept for raw Objective-C `self` / `_cmd` pointer ABI types (`Ptr`, `ScopedPtr`,
+/// `Option Ptr`, and transparent newtypes over them).
+pub concept ObjcPtrLike p {
+    /// Static witness for pointer-like Objective-C receiver / selector types (zero runtime cost).
+    def objcPtrLikeWitness(p: Proxy p): Void
+}
+
+instance ObjcPtrLike Ptr { def objcPtrLikeWitness(_) = () }
+instance ObjcPtrLike ScopedPtr { def objcPtrLikeWitness(_) = () }
+instance ObjcPtrLike (Option Ptr) { def objcPtrLikeWitness(_) = () }
+
+/// Objective-C method implementation signature encoding for functions taking `(self, _cmd, ...)`
+/// and `CFnPtr` values wrapping them (0 to 6 extra arguments).
+pub concept ObjcMethodSig f {
+    /// Compute the Objective-C runtime method encoding string (e.g. `"v@:q"`) from a `Proxy f`.
+    def objcMethodEncodingProxy(p: Proxy f): String
+}
+
+def proxyCFnInner(p: Proxy (CFnPtr f)): Proxy f = Proxy
+def proxyFn2A0(p: Proxy ((a0, a1) -> r)): Proxy a0 = Proxy
+def proxyFn2A1(p: Proxy ((a0, a1) -> r)): Proxy a1 = Proxy
+def proxyFn2R(p: Proxy ((a0, a1) -> r)): Proxy r = Proxy
+def proxyFn3A0(p: Proxy ((a0, a1, a2) -> r)): Proxy a0 = Proxy
+def proxyFn3A1(p: Proxy ((a0, a1, a2) -> r)): Proxy a1 = Proxy
+def proxyFn3A2(p: Proxy ((a0, a1, a2) -> r)): Proxy a2 = Proxy
+def proxyFn3R(p: Proxy ((a0, a1, a2) -> r)): Proxy r = Proxy
+def proxyFn4A0(p: Proxy ((a0, a1, a2, a3) -> r)): Proxy a0 = Proxy
+def proxyFn4A1(p: Proxy ((a0, a1, a2, a3) -> r)): Proxy a1 = Proxy
+def proxyFn4A2(p: Proxy ((a0, a1, a2, a3) -> r)): Proxy a2 = Proxy
+def proxyFn4A3(p: Proxy ((a0, a1, a2, a3) -> r)): Proxy a3 = Proxy
+def proxyFn4R(p: Proxy ((a0, a1, a2, a3) -> r)): Proxy r = Proxy
+def proxyFn5A0(p: Proxy ((a0, a1, a2, a3, a4) -> r)): Proxy a0 = Proxy
+def proxyFn5A1(p: Proxy ((a0, a1, a2, a3, a4) -> r)): Proxy a1 = Proxy
+def proxyFn5A2(p: Proxy ((a0, a1, a2, a3, a4) -> r)): Proxy a2 = Proxy
+def proxyFn5A3(p: Proxy ((a0, a1, a2, a3, a4) -> r)): Proxy a3 = Proxy
+def proxyFn5A4(p: Proxy ((a0, a1, a2, a3, a4) -> r)): Proxy a4 = Proxy
+def proxyFn5R(p: Proxy ((a0, a1, a2, a3, a4) -> r)): Proxy r = Proxy
+def proxyFn6A0(p: Proxy ((a0, a1, a2, a3, a4, a5) -> r)): Proxy a0 = Proxy
+def proxyFn6A1(p: Proxy ((a0, a1, a2, a3, a4, a5) -> r)): Proxy a1 = Proxy
+def proxyFn6A2(p: Proxy ((a0, a1, a2, a3, a4, a5) -> r)): Proxy a2 = Proxy
+def proxyFn6A3(p: Proxy ((a0, a1, a2, a3, a4, a5) -> r)): Proxy a3 = Proxy
+def proxyFn6A4(p: Proxy ((a0, a1, a2, a3, a4, a5) -> r)): Proxy a4 = Proxy
+def proxyFn6A5(p: Proxy ((a0, a1, a2, a3, a4, a5) -> r)): Proxy a5 = Proxy
+def proxyFn6R(p: Proxy ((a0, a1, a2, a3, a4, a5) -> r)): Proxy r = Proxy
+def proxyFn7A0(p: Proxy ((a0, a1, a2, a3, a4, a5, a6) -> r)): Proxy a0 = Proxy
+def proxyFn7A1(p: Proxy ((a0, a1, a2, a3, a4, a5, a6) -> r)): Proxy a1 = Proxy
+def proxyFn7A2(p: Proxy ((a0, a1, a2, a3, a4, a5, a6) -> r)): Proxy a2 = Proxy
+def proxyFn7A3(p: Proxy ((a0, a1, a2, a3, a4, a5, a6) -> r)): Proxy a3 = Proxy
+def proxyFn7A4(p: Proxy ((a0, a1, a2, a3, a4, a5, a6) -> r)): Proxy a4 = Proxy
+def proxyFn7A5(p: Proxy ((a0, a1, a2, a3, a4, a5, a6) -> r)): Proxy a5 = Proxy
+def proxyFn7A6(p: Proxy ((a0, a1, a2, a3, a4, a5, a6) -> r)): Proxy a6 = Proxy
+def proxyFn7R(p: Proxy ((a0, a1, a2, a3, a4, a5, a6) -> r)): Proxy r = Proxy
+def proxyFn8A0(p: Proxy ((a0, a1, a2, a3, a4, a5, a6, a7) -> r)): Proxy a0 = Proxy
+def proxyFn8A1(p: Proxy ((a0, a1, a2, a3, a4, a5, a6, a7) -> r)): Proxy a1 = Proxy
+def proxyFn8A2(p: Proxy ((a0, a1, a2, a3, a4, a5, a6, a7) -> r)): Proxy a2 = Proxy
+def proxyFn8A3(p: Proxy ((a0, a1, a2, a3, a4, a5, a6, a7) -> r)): Proxy a3 = Proxy
+def proxyFn8A4(p: Proxy ((a0, a1, a2, a3, a4, a5, a6, a7) -> r)): Proxy a4 = Proxy
+def proxyFn8A5(p: Proxy ((a0, a1, a2, a3, a4, a5, a6, a7) -> r)): Proxy a5 = Proxy
+def proxyFn8A6(p: Proxy ((a0, a1, a2, a3, a4, a5, a6, a7) -> r)): Proxy a6 = Proxy
+def proxyFn8A7(p: Proxy ((a0, a1, a2, a3, a4, a5, a6, a7) -> r)): Proxy a7 = Proxy
+def proxyFn8R(p: Proxy ((a0, a1, a2, a3, a4, a5, a6, a7) -> r)): Proxy r = Proxy
+
+instance (ObjcMethodSig f) => ObjcMethodSig (CFnPtr f) {
+    def objcMethodEncodingProxy(p) = objcMethodEncodingProxy(proxyCFnInner(p))
+}
+
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode r) => ObjcMethodSig ((s, c) -> r) {
+    def objcMethodEncodingProxy(p) = {
+        let _ = objcPtrLikeWitness(proxyFn2A0(p));
+        let _ = objcPtrLikeWitness(proxyFn2A1(p));
+        objcEncode(proxyFn2R(p)) + "@:"
+    }
+}
+
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode r) => ObjcMethodSig ((s, c, a0) -> r) {
+    def objcMethodEncodingProxy(p) = {
+        let _ = objcPtrLikeWitness(proxyFn3A0(p));
+        let _ = objcPtrLikeWitness(proxyFn3A1(p));
+        objcEncode(proxyFn3R(p)) + "@:" + objcEncode(proxyFn3A2(p))
+    }
+}
+
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode r) => ObjcMethodSig ((s, c, a0, a1) -> r) {
+    def objcMethodEncodingProxy(p) = {
+        let _ = objcPtrLikeWitness(proxyFn4A0(p));
+        let _ = objcPtrLikeWitness(proxyFn4A1(p));
+        objcEncode(proxyFn4R(p)) + "@:" + objcEncode(proxyFn4A2(p)) + objcEncode(proxyFn4A3(p))
+    }
+}
+
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode a2, ObjcEncode r) => ObjcMethodSig ((s, c, a0, a1, a2) -> r) {
+    def objcMethodEncodingProxy(p) = {
+        let _ = objcPtrLikeWitness(proxyFn5A0(p));
+        let _ = objcPtrLikeWitness(proxyFn5A1(p));
+        objcEncode(proxyFn5R(p)) + "@:" + objcEncode(proxyFn5A2(p)) + objcEncode(proxyFn5A3(p)) + objcEncode(proxyFn5A4(p))
+    }
+}
+
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode a2, ObjcEncode a3, ObjcEncode r) => ObjcMethodSig ((s, c, a0, a1, a2, a3) -> r) {
+    def objcMethodEncodingProxy(p) = {
+        let _ = objcPtrLikeWitness(proxyFn6A0(p));
+        let _ = objcPtrLikeWitness(proxyFn6A1(p));
+        objcEncode(proxyFn6R(p)) + "@:" + objcEncode(proxyFn6A2(p)) + objcEncode(proxyFn6A3(p)) + objcEncode(proxyFn6A4(p)) + objcEncode(proxyFn6A5(p))
+    }
+}
+
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode a2, ObjcEncode a3, ObjcEncode a4, ObjcEncode r) => ObjcMethodSig ((s, c, a0, a1, a2, a3, a4) -> r) {
+    def objcMethodEncodingProxy(p) = {
+        let _ = objcPtrLikeWitness(proxyFn7A0(p));
+        let _ = objcPtrLikeWitness(proxyFn7A1(p));
+        objcEncode(proxyFn7R(p)) + "@:" + objcEncode(proxyFn7A2(p)) + objcEncode(proxyFn7A3(p)) + objcEncode(proxyFn7A4(p)) + objcEncode(proxyFn7A5(p)) + objcEncode(proxyFn7A6(p))
+    }
+}
+
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode a2, ObjcEncode a3, ObjcEncode a4, ObjcEncode a5, ObjcEncode r) => ObjcMethodSig ((s, c, a0, a1, a2, a3, a4, a5) -> r) {
+    def objcMethodEncodingProxy(p) = {
+        let _ = objcPtrLikeWitness(proxyFn8A0(p));
+        let _ = objcPtrLikeWitness(proxyFn8A1(p));
+        objcEncode(proxyFn8R(p)) + "@:" + objcEncode(proxyFn8A2(p)) + objcEncode(proxyFn8A3(p)) + objcEncode(proxyFn8A4(p)) + objcEncode(proxyFn8A5(p)) + objcEncode(proxyFn8A6(p)) + objcEncode(proxyFn8A7(p))
+    }
+}
+
+/// Derive the Objective-C runtime method type encoding string (e.g. `"v@:q"`) from any
+/// `(self, _cmd, ...)` function or `CFnPtr` using userland `ObjcEncode` / `ObjcMethodSig`.
+pub def (ObjcMethodSig f) => objcMethodEncoding(fn: f): String =
+    objcMethodEncodingProxy(proxyOf(fn))
+
+/// Add a typed method implementation (`imp` from `sys.ffi.fnPtrTyped`), deriving its
+/// Objective-C runtime type encoding automatically from `imp`'s type signature.
+pub def (ObjcMethodSig f) => objcAddMethodAuto(cls: Ptr, selName: String, imp: CFnPtr f): Bool =
+    c_class_addMethod(cls, c_sel_registerName(selName), sys.ffi.fnPtrRaw(imp), objcMethodEncoding(imp))
 
 /// Attach an Objective-C protocol by name to a class under construction.
 pub def objcAddProtocol(cls: Ptr, protoName: String): Bool =

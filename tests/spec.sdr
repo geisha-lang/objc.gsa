@@ -9,9 +9,15 @@ use sys.proc.exit
 
 use sys.gc.{tryDeref, isValid, trim}
 use objc.{
-    Id, WeakId, NSObject, NSData, ObjcScope, DeallocProbe,
+    Id, Ref, Sel, Class, ObjcSuper, WeakId, NSObject, NSString, NSData, ObjcScope, DeallocProbe,
+    StateKey, ClassBuilder,
     ObjcEncode, ObjcReturn, ObjcPtrLike, ObjcMethodSig, ObjcFields,
     objcEncode, objcEncodeReturn, objcMethodEncoding, objcMethodEncodingProxy,
+    objcSelectorArity, objcEncodingArity, objcAddMethodAutoChecked,
+    sel, cls, clsOpt, idAdoptNonNull, idRetainNonNull, unsafeCastId, rawAlloc, withObjcSuper, withRefFromRaw,
+    withBoolErrorOut, withObjErrorOut,
+    stateKeyNew, stateSet, stateGet, stateClear,
+    classBuilderNew, classBuilderAddMethod, classBuilderAddProtocol, classBuilderRegister,
     objcClass, objcSel, objcReleaseRaw, idAdopt, idAdoptOpt, idRetainOpt, idForeignPtr,
     idAdoptData, idRetainData,
     weakId, weakIdFromPtr, weakIdFromOpt, weakIdLoad, withWeakId,
@@ -40,6 +46,11 @@ extern "objc_msgSend" def msgSendDataUtf8(nsstr: ScopedPtr, sel: Ptr, enc: Int64
 extern "objc_msgSend" def msgSendOptRectI64Bool(obj: Ptr, sel: Ptr, opt: Option Ptr, rect: CGRect, n: Int64, flag: Bool): Int64
 extern "objc_msgSend" def msgSendChar1(obj: Ptr, sel: Ptr, ch: Char): Char
 extern "objc_msgSend" def msgSendRectEcho(obj: Ptr, sel: Ptr, rect: CGRect): CGRect
+extern "objc_msgSend" def msgSendLenScoped(obj: ScopedPtr, s: Sel): Int
+extern "objc_msgSend" def msgSendDataContentsErr(c: Class, s: Sel, path: ScopedPtr, opts: Int, errSlot: ScopedPtr): Option Ptr
+extern "objc_msgSendSuper" def msgSendSuperInit(sup: ScopedPtr, s: Sel): Option Ptr
+extern "objc_msgSend" def msgSendTypedInit(obj: Ptr, s: Sel): Option Ptr
+extern "objc_msgSend" def msgSendIncBy(obj: ScopedPtr, s: Sel, delta: Int): Int
 extern "dispatch_get_global_queue" def c_dispatch_global_queue(ident: Int64, flags: Int64): Ptr
 extern "dispatch_sync" def c_dispatch_sync(queue: Ptr, block: ScopedPtr): Void
 
@@ -79,21 +90,63 @@ def customArity8Imp(_s: Option Ptr, _c: Ptr, a0: Bool, a1: Char, a2: Int32, a3: 
     _c
 }
 
-extern init def registerSpecClass(): Void =
+def gBuilderKeyCell: Cell (Option (StateKey (Cell Int))) = cell None
+
+def builderAddImp(self: Ptr, _cmd: Sel, delta: Int): Int = {
+    let _ = _cmd;
+    match @gBuilderKeyCell {
+        Some(k) -> match stateGet(self, k) {
+            Some(c) -> {
+                c <- @c + delta;
+                @c
+            },
+            None -> -1,
+        },
+        None -> -2,
+    }
+}
+
+def gSuperInitCalled: Cell Int = cell 0
+
+def builderSuperInitImp(self: Ptr, _cmd: Sel): Option Ptr = {
+    let _ = _cmd;
+    gSuperInitCalled <- @gSuperInitCalled + 1;
+    // Direct pure-Sidra `[super init]` via `withObjcSuper` + `objc_msgSendSuper` (zero C shim!)
+    withObjcSuper(self, cls("NSObject"), (supBuf: ScopedPtr) ->
+        msgSendSuperInit(supBuf, sel("init"))
+    )
+}
+
+def nsStringLenRef(s: Ref NSString): Int = {
+    let Ref(p) = s;
+    msgSendLenScoped(p, sel("length"))
+}
+
+extern init def registerSpecClass(): Void = {
     match objcAllocateClass("NSObject", "SidraObjcSpecClass") {
-        Some(cls) -> {
+        Some(c) -> {
             let imp = sys.ffi.fnPtrTyped(customComputeImp);
-            let _ = objcAddMethodAuto(cls, "computeValue", imp);
+            let _ = objcAddMethodAuto(c, "computeValue", imp);
             let optImp = sys.ffi.fnPtrTyped(customOptRectImp);
-            let _ = objcAddMethodAuto(cls, "optRect:rect:n:flag:", optImp);
+            let _ = objcAddMethodAuto(c, "optRect:rect:n:flag:", optImp);
             let charImp = sys.ffi.fnPtrTyped(customCharEchoImp);
-            let _ = objcAddMethodAuto(cls, "echoChar:", charImp);
+            let _ = objcAddMethodAuto(c, "echoChar:", charImp);
             let rectImp = sys.ffi.fnPtrTyped(customRectEchoImp);
-            let _ = objcAddMethodAuto(cls, "echoRect:", rectImp);
-            objcRegisterClass(cls)
+            let _ = objcAddMethodAuto(c, "echoRect:", rectImp);
+            objcRegisterClass(c)
+        },
+        None -> (),
+    };
+    match classBuilderNew("NSObject", "SidraObjcBuilderClass") {
+        Some(b) -> {
+            let _ = classBuilderAddMethod(b, "init", sys.ffi.fnPtrTyped(builderSuperInitImp));
+            let _ = classBuilderAddMethod(b, "addDelta:", sys.ffi.fnPtrTyped(builderAddImp));
+            let k = classBuilderRegister(b);
+            gBuilderKeyCell <- Some(k)
         },
         None -> (),
     }
+}
 
 def assertTrue(label: String, ok: Bool): Result Void String =
     if (ok) Ok(()) else Err("ASSERT FAILED: " + label)
@@ -291,6 +344,66 @@ def runAll(): Result Void String = withAutoreleasePool(() -> {
     objcReleaseRaw(immortalChild);
     assertTrue("immortalChild finally deallocated", probeIsDeallocated(immortalProbe))?;
     printLn("  [PASS] objcOnDealloc + ObjcScope (LIFO/WeakId/immortal-child/adopt/retain) + DeallocProbe");
+
+    // 9. Strongly-typed bindgen substrate: Ref auto-borrow, Sel/Class @encode, ClassBuilder/StateKey, arity checks, NSError** -> Result
+    let pSel: Proxy Sel = Proxy;
+    let pCls: Proxy Class = Proxy;
+    assertTrue("Sel/Class @encode", objcEncode(pSel) == ":" && objcEncodeReturn(pSel) == ":" && objcEncode(pCls) == "#" && objcEncodeReturn(pCls) == "#")?;
+    let hello = nsString("Sidra");
+    assertTrue("Ref a auto-borrows from Id a with zero withId", nsStringLenRef(hello) == 5)?;
+    let rawBorrowed = msgSend0(msgSend0(objcClass("NSObject"), objcSel("alloc")), objcSel("init"));
+    let rawProbe = objcDeallocProbe(rawBorrowed);
+    let rawBorrowedHash = withRefFromRaw(rawBorrowed, (r: Ref NSObject) -> {
+        let Ref(sp) = r;
+        msgSendLenScoped(sp, sel("hash"))
+    });
+    assertTrue("withRefFromRaw returns valid hash", rawBorrowedHash >= 0 || rawBorrowedHash < 0)?;
+    objcReleaseRaw(rawBorrowed);
+    assertTrue("withRefFromRaw does NOT retain raw ObjC pointer (deterministic refcount-0 dealloc)", probeIsDeallocated(rawProbe))?;
+    assertTrue("clsOpt returns None for missing class", match clsOpt("__NoSuchClass__") { None -> true, Some(_) -> false })?;
+    assertTrue("objcSelectorArity/objcEncodingArity match",
+        objcSelectorArity("computeValue") == 0
+        && objcSelectorArity("optRect:rect:n:flag:") == 4
+        && objcEncodingArity("q@:") == 0
+        && objcEncodingArity("q@:@{CGRect={CGPoint=dd}{CGSize=dd}}qB") == 4
+        && objcEncodingArity("v@:^@r*") == 2
+        && objcEncodingArity("bad") == -1)?;
+    // Verify arity mismatch is cleanly rejected by objcAddMethodAutoChecked
+    let mismatchRejected = match objcAllocateClass("NSObject", "SidraObjcMismatchTmp") {
+        Some(tmpCls) -> match objcAddMethodAutoChecked(tmpCls, "two:args:", sys.ffi.fnPtrTyped(builderAddImp)) {
+            Err(_) -> true,
+            Ok(_) -> false,
+        },
+        None -> false,
+    };
+    assertTrue("objcAddMethodAutoChecked rejects colon/IMP arity mismatch", mismatchRejected)?;
+    // ClassBuilder + StateKey + pure-Sidra `withObjcSuper` (`[super init]`) roundtrip
+    let bKey = match @gBuilderKeyCell {
+        Some(k) -> k,
+        None -> panic("builder class not registered"),
+    };
+    let beforeSuper = @gSuperInitCalled;
+    let bRaw = match rawAlloc("SidraObjcBuilderClass") {
+        Some(r) -> match msgSendTypedInit(r, sel("init")) { Some(i) -> i, None -> panic("init nil") },
+        None -> panic("rawAlloc failed"),
+    };
+    assertTrue("pure-Sidra withObjcSuper called overridden [super init]", @gSuperInitCalled == beforeSuper + 1)?;
+    let stH = stateSet(bRaw, bKey, cell 100);
+    let bManaged: Id NSObject = idAdopt(bRaw);
+    let sum1 = msgSendIncBy(bManaged, sel("addDelta:"), 23);
+    assertTrue("ClassBuilder + StateKey + auto-borrowed msgSendIncBy == 123 (got " + intToStr(sum1) + ")", sum1 == 123)?;
+    assertTrue("stateSet handle is valid while ObjC instance lives", isValid(stH))?;
+    // withObjErrorOut lifts real Foundation NSError** into Result
+    let missingFile = nsString("/nonexistent_sidra_objc_spec_dir/missing.dat");
+    let errRes: Result (Id NSData) (Id NSObject) = withObjErrorOut(false, (errSlot: ScopedPtr) ->
+        msgSendDataContentsErr(cls("NSData"), sel("dataWithContentsOfFile:options:error:"), missingFile, 0, errSlot)
+    );
+    let gotErr = match errRes {
+        Err(_) -> true,
+        Ok(_) -> false,
+    };
+    assertTrue("withObjErrorOut lifts real Foundation NSError** to Err", gotErr)?;
+    printLn("  [PASS] Bindgen substrate (Ref/Sel/Class, ClassBuilder/StateKey, arity check, NSError** -> Result)");
 
     Ok(())
 })

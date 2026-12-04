@@ -60,6 +60,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           sidra check
+          (cd tools/objc-bindgen && sidra check)
           sidra verify --json
           sidra verify --pkg objc=src --src-root src --json tests/spec.sdr
           sidra doc objc >/dev/null

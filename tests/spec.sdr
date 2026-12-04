@@ -1,33 +1,42 @@
 // Verification suite for `objc.sdr` (`tests/spec.sdr`).
 
-use std.option.{Some, None}
+use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.intToStr
+use std.generic.{Proxy}
 use sys.io.eprintLn
 use sys.proc.exit
 
 use sys.gc.{tryDeref, isValid, trim}
 use objc.{
     Id, WeakId, NSObject, NSData,
+    ObjcEncode, ObjcReturn, ObjcPtrLike, ObjcMethodSig, ObjcFields,
+    objcEncode, objcEncodeReturn, objcMethodEncoding, objcMethodEncodingProxy,
     objcClass, objcSel, objcReleaseRaw, idAdopt, idAdoptOpt, idRetainOpt, idForeignPtr,
     idAdoptData, idRetainData,
     weakId, weakIdFromPtr, weakIdFromOpt, weakIdLoad, withWeakId,
     withAutoreleasePool,
     nsString, fromNSString, fromNSStringPtr, fromNSDataUtf8,
-    objcAllocateClass, objcAddMethodTyped, objcRegisterClass,
+    objcAllocateClass, objcAddMethodTyped, objcAddMethodAuto, objcRegisterClass,
     objcAttachPinned, objcClearAssocHandle, objcGetAssocHandle, objcGetAssocPinned,
     objcBlock0,
     DispatchQoS, QosUtility, dispatchQueueSerial, dispatchSync, dispatchAsync,
     msgSend0, msgSend1I64, msgSendInt0
 }
 
-extern data CGPoint { x: Float, y: Float }
-extern data CGSize { w: Float, h: Float }
-extern data CGRect { origin: CGPoint, size: CGSize }
+extern data CGPoint : ObjcEncode, ObjcReturn { x: Float, y: Float }
+extern data CGSize : ObjcEncode, ObjcReturn { w: Float, h: Float }
+extern data CGRect : ObjcEncode, ObjcReturn { origin: CGPoint, size: CGSize }
+extern data SingleScalar(Float32) : ObjcEncode, ObjcReturn
+extern data SignedRange : ObjcEncode, ObjcReturn { location: Int64, length: Int64 }
+data RawObjcId(Ptr) : ObjcEncode, ObjcReturn, ObjcPtrLike
 
 extern "objc_msgSend" def msgSendValueWithRect(cls: Ptr, sel: Ptr, rect: CGRect): Ptr
 extern "objc_msgSend" def msgSendRectValue(obj: Ptr, sel: Ptr): CGRect
 extern "objc_msgSend" def msgSendDataUtf8(nsstr: ScopedPtr, sel: Ptr, enc: Int64): Ptr
+extern "objc_msgSend" def msgSendOptRectI64Bool(obj: Ptr, sel: Ptr, opt: Option Ptr, rect: CGRect, n: Int64, flag: Bool): Int64
+extern "objc_msgSend" def msgSendChar1(obj: Ptr, sel: Ptr, ch: Char): Char
+extern "objc_msgSend" def msgSendRectEcho(obj: Ptr, sel: Ptr, rect: CGRect): CGRect
 extern "dispatch_get_global_queue" def c_dispatch_global_queue(ident: Int64, flags: Int64): Ptr
 extern "dispatch_sync" def c_dispatch_sync(queue: Ptr, block: ScopedPtr): Void
 
@@ -44,11 +53,40 @@ def customComputeImp(self: Ptr, _cmd: Ptr): Int = {
     }
 }
 
+def customOptRectImp(self: RawObjcId, _cmd: Ptr, opt: Option Ptr, rect: CGRect, n: Int64, flag: Bool): Int64 = {
+    let _ = (self, _cmd);
+    let bonus: Int64 = match opt { Some(_) -> 100, None -> 1 };
+    let fl: Int64 = if (flag) 10 else 0;
+    let sum: Int64 = floatToInt(rect.origin.x + rect.size.w);
+    bonus + fl + n + sum
+}
+
+def customCharEchoImp(_s: Ptr, _c: Ptr, ch: Char): Char = intToChar(charToInt(ch) + 256)
+def customRectEchoImp(_s: Ptr, _c: Ptr, rect: CGRect): CGRect = rect
+
+def customArity3Imp(_s: ScopedPtr, _c: Ptr, a0: Int32): Float32 = { let _ = (_s, _c, a0); 0.0f32 }
+def customArity4Imp(_s: Ptr, _c: Ptr, a0: Char, a1: String): Bool = { let _ = (_s, _c, a0, a1); true }
+def customArity5Imp(_s: Ptr, _c: Ptr, a0: SingleScalar, a1: SignedRange, a2: GCHandle Int): Void = { let _ = (_s, _c, a0, a1, a2); () }
+def customArity7Imp(_s: Ptr, _c: Ptr, a0: Int, a1: Int64, a2: Int32, a3: Float, a4: Float32): CFnPtr ((Ptr, Ptr) -> Int) = {
+    let _ = (_s, _c, a0, a1, a2, a3, a4);
+    sys.ffi.fnPtrTyped(customComputeImp)
+}
+def customArity8Imp(_s: Option Ptr, _c: Ptr, a0: Bool, a1: Char, a2: Int32, a3: Int64, a4: Float32, a5: Float): Ptr = {
+    let _ = (_s, a0, a1, a2, a3, a4, a5);
+    _c
+}
+
 extern init def registerSpecClass(): Void =
     match objcAllocateClass("NSObject", "SidraObjcSpecClass") {
         Some(cls) -> {
             let imp = sys.ffi.fnPtrTyped(customComputeImp);
-            let _ = objcAddMethodTyped(cls, "computeValue", imp, sys.objc.methodEncoding(imp));
+            let _ = objcAddMethodAuto(cls, "computeValue", imp);
+            let optImp = sys.ffi.fnPtrTyped(customOptRectImp);
+            let _ = objcAddMethodAuto(cls, "optRect:rect:n:flag:", optImp);
+            let charImp = sys.ffi.fnPtrTyped(customCharEchoImp);
+            let _ = objcAddMethodAuto(cls, "echoChar:", charImp);
+            let rectImp = sys.ffi.fnPtrTyped(customRectEchoImp);
+            let _ = objcAddMethodAuto(cls, "echoRect:", rectImp);
             objcRegisterClass(cls)
         },
         None -> (),
@@ -77,7 +115,29 @@ def runAll(): Result Void String = withAutoreleasePool(() -> {
     assertTrue("CGRect NSValue round-trip (got " + intToStr(rectSum) + ")", rectSum == 346)?;
     printLn("  [PASS] CGRect HFA objc_msgSend via Foundation NSValue");
 
-    // 3. Dynamic ObjC subclass registered in `extern init` + associated typed GCHandle
+    // 3. Dynamic ObjC subclass registered in `extern init` + associated typed GCHandle + userland `objcMethodEncoding`
+    let encCompute = objcMethodEncoding(sys.ffi.fnPtrTyped(customComputeImp));
+    let encOptRect = objcMethodEncoding(customOptRectImp);
+    let encChar = objcMethodEncoding(customCharEchoImp);
+    let encRectEcho = objcMethodEncoding(customRectEchoImp);
+    let encA3 = objcMethodEncoding(customArity3Imp);
+    let encA4 = objcMethodEncoding(customArity4Imp);
+    let encA5 = objcMethodEncoding(customArity5Imp);
+    let encA7 = objcMethodEncoding(customArity7Imp);
+    let encA8 = objcMethodEncoding(customArity8Imp);
+    let pRect: Proxy CGRect = Proxy;
+    let encDirectRect = objcEncode(pRect);
+    let encDirectRetRect = objcEncodeReturn(pRect);
+    assertTrue("userland objcEncode(Proxy CGRect) == {CGRect={CGPoint=dd}{CGSize=dd}}", encDirectRect == "{CGRect={CGPoint=dd}{CGSize=dd}}" && encDirectRetRect == encDirectRect)?;
+    assertTrue("userland objcMethodEncoding(customComputeImp) == q@:", encCompute == "q@:")?;
+    assertTrue("userland objcMethodEncoding(customOptRectImp) == q@:@{CGRect={CGPoint=dd}{CGSize=dd}}qB", encOptRect == "q@:@{CGRect={CGPoint=dd}{CGSize=dd}}qB")?;
+    assertTrue("userland objcMethodEncoding(customCharEchoImp) == C@:C", encChar == "C@:C")?;
+    assertTrue("userland objcMethodEncoding(customRectEchoImp) == {CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}", encRectEcho == "{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}")?;
+    assertTrue("userland objcMethodEncoding(arity3) == f@:i", encA3 == "f@:i")?;
+    assertTrue("userland objcMethodEncoding(arity4) == B@:C*", encA4 == "B@:C*")?;
+    assertTrue("userland objcMethodEncoding(arity5) == v@:{SingleScalar=f}{SignedRange=qq}q", encA5 == "v@:{SingleScalar=f}{SignedRange=qq}q")?;
+    assertTrue("userland objcMethodEncoding(arity7) == ^?@:qqidf", encA7 == "^?@:qqidf")?;
+    assertTrue("userland objcMethodEncoding(arity8) == @@:BCiqfd", encA8 == "@@:BCiqfd")?;
     let testCls = objcClass("SidraObjcSpecClass");
     let raw = msgSend0(msgSend0(testCls, objcSel("alloc")), objcSel("init"));
     let st = cell 32;
@@ -85,9 +145,18 @@ def runAll(): Result Void String = withAutoreleasePool(() -> {
     let liveBefore = match tryDeref(pinnedH) { Some(c) -> @c == 32, None -> false };
     assertTrue("tryDeref live before computeValue", liveBefore)?;
     let v = msgSendInt0(raw, objcSel("computeValue"));
+    let rNone = msgSendOptRectI64Bool(raw, objcSel("optRect:rect:n:flag:"), None, inRect, 5, false);
+    let rSome = msgSendOptRectI64Bool(raw, objcSel("optRect:rect:n:flag:"), Some(raw), inRect, 5, true);
+    let echoedCh = msgSendChar1(raw, objcSel("echoChar:"), intToChar(255));
+    let echoedRect = msgSendRectEcho(raw, objcSel("echoRect:"), inRect);
+    let echoedSum = floatToInt(echoedRect.origin.x + echoedRect.origin.y + echoedRect.size.w + echoedRect.size.h);
     let _ = idAdopt(raw);
     assertTrue("dynamic ObjC subclass + assoc typed GCHandle (got " + intToStr(v) + ")", v == 42)?;
-    printLn("  [PASS] extern init dynamic ObjC subclass + auto-releasing typed GCHandle");
+    assertTrue("objcAddMethodAuto Option Ptr + CGRect + Int64 + Bool (None)", rNone == 118)?;
+    assertTrue("objcAddMethodAuto Option Ptr + CGRect + Int64 + Bool (Some)", rSome == 227)?;
+    assertTrue("objcAddMethodAuto Char unsigned 0xFF round-trip", charToInt(echoedCh) == 255)?;
+    assertTrue("objcAddMethodAuto CGRect return round-trip", echoedSum == 346)?;
+    printLn("  [PASS] extern init dynamic ObjC subclass + userland ObjcEncode/ObjcMethodSig + auto-releasing typed GCHandle");
 
     // 4. Apple Objective-C Block executed via libdispatch `dispatch_sync`
     let blkCounter = cell 0;

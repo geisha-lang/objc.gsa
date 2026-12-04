@@ -83,7 +83,7 @@ def runMain(): Result Void String = {
     );
 
     let allClasses = collectAllClasses(cfg.cfgModules);
-    let ctx = buildGenCtx(ast, cfg.cfgModulePrefix, allClasses, cfg.cfgStructs, cfg.cfgEnums, cfg.cfgProtocols);
+    let ctx = buildGenCtx(ast, cfg.cfgModulePrefix, allClasses, cfg.cfgStructs, cfg.cfgEnums, cfg.cfgProtocols, cfg.cfgNullableReturns);
 
     mkdirAll(outDir)?;
     writeFile(outDir + "/types.sdr", emitTypes(ctx))?;

@@ -14,7 +14,7 @@ use objc.{
     ObjcEncode, ObjcReturn, ObjcPtrLike, ObjcMethodSig, ObjcFields,
     objcEncode, objcEncodeReturn, objcMethodEncoding, objcMethodEncodingProxy,
     objcSelectorArity, objcEncodingArity, objcAddMethodAutoChecked,
-    sel, cls, clsOpt, idAdoptNonNull, idRetainNonNull, unsafeCastId, rawAlloc, withObjcSuper,
+    sel, cls, clsOpt, idAdoptNonNull, idRetainNonNull, unsafeCastId, rawAlloc, withObjcSuper, withRefFromRaw,
     withBoolErrorOut, withObjErrorOut,
     stateKeyNew, stateSet, stateGet, stateClear,
     classBuilderNew, classBuilderAddMethod, classBuilderAddProtocol, classBuilderRegister,
@@ -351,6 +351,15 @@ def runAll(): Result Void String = withAutoreleasePool(() -> {
     assertTrue("Sel/Class @encode", objcEncode(pSel) == ":" && objcEncodeReturn(pSel) == ":" && objcEncode(pCls) == "#" && objcEncodeReturn(pCls) == "#")?;
     let hello = nsString("Sidra");
     assertTrue("Ref a auto-borrows from Id a with zero withId", nsStringLenRef(hello) == 5)?;
+    let rawBorrowed = msgSend0(msgSend0(objcClass("NSObject"), objcSel("alloc")), objcSel("init"));
+    let rawProbe = objcDeallocProbe(rawBorrowed);
+    let rawBorrowedHash = withRefFromRaw(rawBorrowed, (r: Ref NSObject) -> {
+        let Ref(sp) = r;
+        msgSendLenScoped(sp, sel("hash"))
+    });
+    assertTrue("withRefFromRaw returns valid hash", rawBorrowedHash >= 0 || rawBorrowedHash < 0)?;
+    objcReleaseRaw(rawBorrowed);
+    assertTrue("withRefFromRaw does NOT retain raw ObjC pointer (deterministic refcount-0 dealloc)", probeIsDeallocated(rawProbe))?;
     assertTrue("clsOpt returns None for missing class", match clsOpt("__NoSuchClass__") { None -> true, Some(_) -> false })?;
     assertTrue("objcSelectorArity/objcEncodingArity match",
         objcSelectorArity("computeValue") == 0

@@ -26,6 +26,7 @@ pub data BindgenConfig {
     cfgStructs: List String,
     cfgEnums: List String,
     cfgProtocols: List String,
+    cfgNullableReturns: List String,
     cfgModules: List ModuleSpec,
 }
 
@@ -150,6 +151,7 @@ pub def parseBindgenConfig(content: String): Result BindgenConfig String = {
         "NSCopying", "NSMutableCopying", "NSCoding", "NSSecureCoding",
         "UITraitEnvironment", "UICoordinateSpace", "CALayerDelegate"
     ];
+    let nullableReturns: Cell (List String) = cell Nil;
 
     let inModule = cell false;
     let curModName = cell "";
@@ -215,6 +217,7 @@ pub def parseBindgenConfig(content: String): Result BindgenConfig String = {
                         else if (k == "structs") match parseStringArray(valStr) { Ok(vs) -> structs <- vs, Err(e) -> errOpt <- Some(e) }
                         else if (k == "enums") match parseStringArray(valStr) { Ok(vs) -> enums <- vs, Err(e) -> errOpt <- Some(e) }
                         else if (k == "protocols") match parseStringArray(valStr) { Ok(vs) -> protos <- vs, Err(e) -> errOpt <- Some(e) }
+                        else if (k == "nullable_returns") match parseStringArray(valStr) { Ok(vs) -> nullableReturns <- vs, Err(e) -> errOpt <- Some(e) }
                         else errOpt <- Some("unknown top-level config field: " + k)
                     }
                 },
@@ -235,6 +238,7 @@ pub def parseBindgenConfig(content: String): Result BindgenConfig String = {
             cfgStructs: @structs,
             cfgEnums: @enums,
             cfgProtocols: @protos,
+            cfgNullableReturns: @nullableReturns,
             cfgModules: listRev(@modsRev),
         }),
     }

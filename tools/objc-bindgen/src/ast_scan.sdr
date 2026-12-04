@@ -73,6 +73,7 @@ pub data SdkAst {
     astRawEnums: Vec RawEnum,
     astClasses: Map String RawClass,
     astClassNames: Vec String,
+    astProtocols: Map String (Vec RawMethod),
     astProtocolCount: Cell Int,
 }
 
@@ -623,8 +624,8 @@ def parseTopLevelDecl(m: Mmap, n: Int, pos: Cell Int, targetPlat: String, ast: S
                                 eatComma(m, n, pos)
                             }
                         }
-                    } else if ((@kind == "ObjCInterfaceDecl" || @kind == "ObjCCategoryDecl") && expectChar(m, n, pos, 91)) {
-                        let catNm = if (@kind == "ObjCCategoryDecl") @name else "";
+                    } else if ((@kind == "ObjCInterfaceDecl" || @kind == "ObjCCategoryDecl" || @kind == "ObjCProtocolDecl") && expectChar(m, n, pos, 91)) {
+                        let catNm = if (@kind == "ObjCCategoryDecl") @name else if (@kind == "ObjCProtocolDecl") "protocol:" + @name else "";
                         let ago = cell true;
                         while (@ago && @pos < n) {
                             skipWsLoop(m, n, pos);
@@ -665,7 +666,25 @@ def parseTopLevelDecl(m: Mmap, n: Int, pos: Cell Int, targetPlat: String, ast: S
                 reConsts: enumConsts,
             })
         } else if (@kind == "ObjCProtocolDecl") {
-            ast.astProtocolCount <- @(ast.astProtocolCount) + 1
+            ast.astProtocolCount <- @(ast.astProtocolCount) + 1;
+            if (strLen(@name) > 0 && vecLen(methods) > 0) {
+                let pMethods = match mapGet(ast.astProtocols, @name) {
+                    Some(existing) -> existing,
+                    None -> {
+                        let v: Vec RawMethod = vecNew();
+                        mapInsert(ast.astProtocols, @name, v);
+                        v
+                    },
+                };
+                let pmi = cell 0;
+                while (@pmi < vecLen(methods)) {
+                    match vecGet(methods, @pmi) {
+                        Some(rm) -> vecPush(pMethods, rm),
+                        None -> (),
+                    };
+                    pmi <- @pmi + 1
+                }
+            }
         } else if (@kind == "ObjCInterfaceDecl" && strLen(@name) > 0) {
             let ci = ensureClass(ast, @name);
             if (strLen(@superName) > 0) ci.rcSuper <- @superName;
@@ -711,6 +730,7 @@ pub def scanSdkAst(astJsonPath: String, targetPlat: String): Result SdkAst Strin
             astRawEnums: vecNew(),
             astClasses: mapNew(),
             astClassNames: vecNew(),
+            astProtocols: mapNew(),
             astProtocolCount: cell 0,
         };
         if (expectChar(m, n, pos, 123)) {

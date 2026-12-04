@@ -60,6 +60,7 @@ pub data GenCtx {
     gcClassSet: Map String Bool,
     gcProtosUsed: Vec String,
     gcProtoSet: Map String Bool,
+    gcNullableReturns: Map String Bool,
 }
 
 def modPath(ctx: GenCtx, leaf: String): String =
@@ -285,7 +286,8 @@ pub def buildGenCtx(
     targetClasses: List String,
     targetStructs: List String,
     targetEnums: List String,
-    targetProtos: List String
+    targetProtos: List String,
+    nullableReturns: List String
 ): GenCtx = {
     let allStructs: Map String ResolvedStruct = mapNew();
     let pass = cell 0;
@@ -493,6 +495,44 @@ pub def buildGenCtx(
         pi2 <- @pi2 + 1
     };
 
+    let pi3 = cell 0;
+    while (@pi3 < vecLen(protosUsed)) {
+        let pn = vecGetOr(protosUsed, @pi3, "");
+        match mapGet(ast.astProtocols, pn) {
+            Some(pms) -> {
+                let mi = cell 0;
+                while (@mi < vecLen(pms)) {
+                    match vecGet(pms, @mi) {
+                        Some(m) -> {
+                            addEnum(stripPrefix(cleanObjcType(m.rmRetQual), "enum "));
+                            let pi = cell 0;
+                            while (@pi < vecLen(m.rmParams)) {
+                                match vecGet(m.rmParams, @pi) {
+                                    Some(p) -> addEnum(stripPrefix(cleanObjcType(p.rpQual), "enum ")),
+                                    None -> (),
+                                };
+                                pi <- @pi + 1
+                            }
+                        },
+                        None -> (),
+                    };
+                    mi <- @mi + 1
+                }
+            },
+            None -> (),
+        };
+        pi3 <- @pi3 + 1
+    };
+
+    let nullRetSet: Map String Bool = mapNew();
+    let nrCur = cell nullableReturns;
+    while (match @nrCur { Nil -> false, Cons(_, _) -> true }) {
+        match @nrCur {
+            Cons(nr, rest) -> { mapInsert(nullRetSet, nr, true); nrCur <- rest },
+            Nil -> (),
+        }
+    };
+
     GenCtx {
         gcAst: ast,
         gcModPrefix: modPrefix,
@@ -505,6 +545,7 @@ pub def buildGenCtx(
         gcClassSet: classSet,
         gcProtosUsed: protosUsed,
         gcProtoSet: protoSet,
+        gcNullableReturns: nullRetSet,
     }
 }
 
@@ -535,8 +576,13 @@ def parseObjcType(ctx: GenCtx, qual: String, desug: String, ownerCls: String, is
         let bn = stripSpaces(cd);
         if (bn == "void(^)(void)") Some(PtBlock { pbSig: "void0", pbNullable: isNullable })
         else if (bn == "void(^)(bool)" || bn == "void(^)(BOOL)" || bn == "void(^)(signedchar)") Some(PtBlock { pbSig: "void1bool", pbNullable: isNullable })
-        else if (bn == "void(^)(id)" || bn == "void(^)(NSAnimationContext*)") Some(PtBlock { pbSig: "void1ptr", pbNullable: isNullable })
-        else None
+        else if (bn == "void(^)(id)") Some(PtBlock { pbSig: "void1ptr", pbNullable: isNullable })
+        else if (strStartsWith(bn, "void(^)(") && strEndsWith(bn, "*)")) {
+            let inner = strSlice(bn, 8, strLen(bn) - 2);
+            if (isValidIdent(inner) && mapContains(ctx.gcClassSet, inner))
+                Some(PtBlock { pbSig: "void1ptr", pbNullable: isNullable })
+            else None
+        } else None
     } else if (cq == "BOOL" || cq == "bool" || cq == "_Bool" || cd == "bool" || cd == "_Bool") {
         Some(PtScalar { psSidra: "Bool", psAbiKey: "b", psAbiTy: "Bool" })
     } else if (cq == "CGFloat" || cq == "double" || cq == "NSTimeInterval" || cd == "double") {
@@ -579,15 +625,15 @@ def parseObjcType(ctx: GenCtx, qual: String, desug: String, ownerCls: String, is
                 if (isNullable) Some(PtScalar { psSidra: "Option Ptr", psAbiKey: "optr", psAbiTy: "Option Ptr" })
                 else Some(PtScalar { psSidra: "Ptr", psAbiKey: "ptr", psAbiTy: "Ptr" })
             } else {
-                // Typedef'd NSString* aliases on macOS/iOS (e.g. NSColorSpaceName, NSNotificationName, NSAttributedStringKey)
+                // Typedef'd NSString* aliases & macro-decorated pointers (e.g. NS_EXTENSION_UNAVAILABLE_IOS UIApplication *)
                 let noGenQ = stripGenericArgs(cq);
                 let noGenD = stripGenericArgs(cd);
-                let cand = if (strEndsWith(noGenQ, "*")) noGenQ else if (strEndsWith(noGenD, "*")) noGenD else "";
-                if (strEndsWith(cand, "*")) {
-                    let base = strTrim(strSlice(cand, 0, strLen(cand) - 1));
-                    if (isValidIdent(base) && mapContains(ctx.gcClassSet, base)) {
-                        Some(PtObjcObj { poClass: base, poNullable: isNullable || !isNonnull, poInstancetype: false })
-                    } else None
+                let baseQ = if (strEndsWith(noGenQ, "*")) strTrim(strSlice(noGenQ, 0, strLen(noGenQ) - 1)) else "";
+                let baseD = if (strEndsWith(noGenD, "*")) strTrim(strSlice(noGenD, 0, strLen(noGenD) - 1)) else "";
+                if (isValidIdent(baseQ) && mapContains(ctx.gcClassSet, baseQ)) {
+                    Some(PtObjcObj { poClass: baseQ, poNullable: isNullable || !isNonnull, poInstancetype: false })
+                } else if (isValidIdent(baseD) && mapContains(ctx.gcClassSet, baseD)) {
+                    Some(PtObjcObj { poClass: baseD, poNullable: isNullable || !isNonnull, poInstancetype: false })
                 } else None
             }
         }
@@ -1098,6 +1144,33 @@ pub def emitFrameworkModule(
                                 }
                             };
 
+                            let pIdxProto = cell 0;
+                            while (@pIdxProto < vecLen(ci.rcProtocols)) {
+                                let pn = vecGetOr(ci.rcProtocols, @pIdxProto, "");
+                                if (mapContains(ctx.gcProtoSet, pn)) {
+                                    match mapGet(ctx.gcAst.astProtocols, pn) {
+                                        Some(pms) -> {
+                                            let pmi = cell 0;
+                                            while (@pmi < vecLen(pms)) {
+                                                match vecGet(pms, @pmi) {
+                                                    Some(pm) -> {
+                                                        let key = (if (pm.rmIsInstance) "-" else "+") + pm.rmSel;
+                                                        if (!mapContains(seenSel, key)) {
+                                                            mapInsert(seenSel, key, true);
+                                                            vecPush(mList, pm)
+                                                        }
+                                                    },
+                                                    None -> (),
+                                                };
+                                                pmi <- @pmi + 1
+                                            }
+                                        },
+                                        None -> (),
+                                    }
+                                };
+                                pIdxProto <- @pIdxProto + 1
+                            };
+
                             let j = cell 0;
                             while (@j < vecLen(mList)) {
                                 match vecGet(mList, @j) {
@@ -1105,7 +1178,12 @@ pub def emitFrameworkModule(
                                     Some(m) -> if (!isSkippedSelector(m.rmSel)) {
                                         match parseObjcType(ctx, m.rmRetQual, m.rmRetDesug, cn, true) {
                                             None -> (),
-                                            Some(retPt) -> {
+                                            Some(rawRetPt) -> {
+                                                let retPt = if (mapContains(ctx.gcNullableReturns, cn + "." + m.rmSel)) match rawRetPt {
+                                                    PtObjcObj { poClass, poNullable: _, poInstancetype } ->
+                                                        PtObjcObj { poClass: poClass, poNullable: true, poInstancetype: poInstancetype },
+                                                    other -> other,
+                                                } else rawRetPt;
                                                 let pTypes: Vec (String, ParsedType) = vecNew();
                                                 let ok = cell true;
                                                 let pi = cell 0;
@@ -1153,7 +1231,7 @@ pub def emitFrameworkModule(
                                                         PtObjcObj { poClass: _, poNullable: _, poInstancetype: _ } -> true,
                                                         _ -> false,
                                                     });
-                                                    if (errOk && @nullBranchCount <= 2) {
+                                                    if (errOk && @nullBranchCount <= 3) {
                                                         let hasErrOut = @errCount == 1;
                                                         let isFusedInit = m.rmIsInstance && m.rmConsumesSelf && strStartsWith(m.rmSel, "init");
                                                         let baseNm0 = clsPrefix + selectorToCamel(m.rmSel);

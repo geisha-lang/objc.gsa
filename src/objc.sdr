@@ -177,6 +177,15 @@ pub def unsafeCastId(obj: Id a): Id b = match obj {
     Id(fp) -> Id(fp),
 }
 
+/// Borrow an existing non-null raw Objective-C `Ptr` as a `$Scoped` `Ref a`
+/// for the duration of `f`, with zero retain/release overhead and no GC allocation.
+///
+/// Useful inside Objective-C IMP callbacks (`self: Ptr`, `event: Ptr`) or legacy handle
+/// wrappers where incrementing refcounts would alter deterministic teardown.
+/// Caller must ensure `raw` is non-null and remains alive throughout `f`.
+pub def (NoScoped r) => withRefFromRaw(raw: Ptr, f: (Ref a) -> r): r =
+    sys.ffi.withForeign(sys.ffi.foreignBorrowed(raw), (sp: ScopedPtr) -> f(Ref(sp)))
+
 /// Allocate a raw `+1` uninitialized Objective-C instance (for fused `alloc` + `init*` constructors).
 pub def rawAlloc(className: String): Option Ptr = match clsOpt(className) {
     None -> None,

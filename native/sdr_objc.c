@@ -124,17 +124,30 @@ void *sdr_objc_nsstring_from_utf8_data(void *nsdata)
     return (void *)s;
 }
 
+void *sdr_objc_nsstring_from_utf8_len(const char *utf8, int64_t len)
+{
+    if (utf8 == NULL || len < 0) {
+        utf8 = "";
+        len = 0;
+    }
+    Class nsStrCls = objc_getClass("NSString");
+    if (nsStrCls == Nil) return NULL;
+    typedef id (*alloc_fn)(id, SEL);
+    typedef id (*init_bytes_fn)(id, SEL, const void *, uint64_t, uint64_t);
+    id alloc = ((alloc_fn)objc_msgSend)((id)nsStrCls, sel_registerName("alloc"));
+    if (alloc == nil) return NULL;
+    /* NSUTF8StringEncoding == 4; returns pure +1 owned NSString without touching autoreleasepool */
+    id s = ((init_bytes_fn)objc_msgSend)(
+        alloc, sel_registerName("initWithBytes:length:encoding:"),
+        (const void *)utf8, (uint64_t)len, 4ULL
+    );
+    return (void *)s;
+}
+
 void *sdr_objc_nsstring_from_utf8(const char *utf8)
 {
     if (utf8 == NULL) utf8 = "";
-    Class nsStrCls = objc_getClass("NSString");
-    if (nsStrCls == Nil) return NULL;
-    SEL sel = sel_registerName("stringWithUTF8String:");
-    typedef id (*msg_fn)(id, SEL, const char *);
-    id s = ((msg_fn)objc_msgSend)((id)nsStrCls, sel, utf8);
-    if (s == nil) return NULL;
-    objc_retain(s);
-    return (void *)s;
+    return sdr_objc_nsstring_from_utf8_len(utf8, (int64_t)strlen(utf8));
 }
 
 const char *sdr_objc_nsstring_to_utf8(void *nsstr)
@@ -635,6 +648,7 @@ void *sdr_objc_weak_new(void *obj) { (void)obj; return NULL; }
 void *sdr_objc_weak_load(void *slot) { (void)slot; return NULL; }
 void *sdr_objc_adopt_nsdata(void *obj) { (void)obj; return NULL; }
 void *sdr_objc_retain_nsdata(void *obj) { (void)obj; return NULL; }
+void *sdr_objc_nsstring_from_utf8_len(const char *utf8, int64_t len) { (void)utf8; (void)len; return NULL; }
 void *sdr_objc_nsstring_from_utf8(const char *utf8) { (void)utf8; return NULL; }
 void *sdr_objc_nsstring_from_utf8_data(void *nsdata) { (void)nsdata; return NULL; }
 const char *sdr_objc_nsstring_to_utf8(void *nsstr) { (void)nsstr; return ""; }

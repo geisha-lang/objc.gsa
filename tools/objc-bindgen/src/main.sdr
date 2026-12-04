@@ -1,0 +1,130 @@
+/// Pure Sidra Apple SDK -> Sidra binding generator (`objc-bindgen`).
+///
+/// Reads a declarative `objc-bindgen.toml` manifest, invokes Xcode
+/// `clang -x objective-c -fsyntax-only -fobjc-arc -Xclang -ast-dump=json` (cached),
+/// streams the AST via zero-copy `sys.fs.withMmap`, and emits strongly-typed Sidra
+/// bindings directly targeting `objc` v0.4.0 (supporting both macOS and iOS SDKs).
+
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, strJoin, strStartsWith}
+use std.vec.{vecLen}
+use std.path.{pathDirname}
+use sys.env.{argCount, argAt}
+use sys.fs.{fileExists, mkdirAll, readFile, writeFile}
+use sys.proc.{shell}
+use sys.time.{monotonicMs}
+use config.{BindgenConfig, ModuleSpec, parseBindgenConfig}
+use ast_scan.{scanSdkAst}
+use emit.{buildGenCtx, emitTypes, emitClasses, emitFrameworkModule}
+
+def ensureAstDump(cfg: BindgenConfig, astPath: String, forceRefresh: Bool): Result Void String =
+    if (!forceRefresh && fileExists(astPath)) Ok(())
+    else {
+        let dir = pathDirname(astPath);
+        if (strLen(dir) > 0 && dir != ".") mkdirAll(dir)?;
+        let headerSrc = strJoin(cfg.cfgImports, "\\n") + "\\n";
+        printLn("[objc-bindgen] Dumping Clang AST for sdk=" + cfg.cfgSdk + " target=" + cfg.cfgTarget + " -> " + astPath);
+        let cmd = "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer bash -c '"
+            + "SDK=$(xcrun --sdk " + cfg.cfgSdk + " --show-sdk-path) && "
+            + "CLANG=$(xcrun --find clang) && "
+            + "printf \"" + headerSrc + "\" | \"$CLANG\" -x objective-c -fsyntax-only -fobjc-arc "
+            + "-isysroot \"$SDK\" -target " + cfg.cfgTarget + " -Xclang -ast-dump=json - > \"" + astPath + "\"'";
+        let code = shell(cmd);
+        if (code == 0) Ok(())
+        else Err("clang AST dump failed (exit " + intToStr(code) + ")")
+    }
+
+def collectAllClasses(mods: List ModuleSpec): List String = match mods {
+    Nil -> Nil,
+    Cons(m, rest) -> std.list.listAppend(m.msClasses, collectAllClasses(rest)),
+}
+
+def runMain(): Result Void String = {
+    let configPath = cell "objc-bindgen.toml";
+    let astOverride = cell "";
+    let outOverride = cell "";
+    let forceRefresh = cell false;
+    let showHelp = cell false;
+
+    let argc = argCount();
+    let i = cell 1;
+    while (@i < argc) {
+        let a = argAt(@i);
+        let next = if (@i + 1 < argc) argAt(@i + 1) else "";
+        if ((a == "--config" || a == "-c") && @i + 1 < argc) { configPath <- next; i <- @i + 2 }
+        else if (a == "--ast-json" && @i + 1 < argc) { astOverride <- next; i <- @i + 2 }
+        else if (a == "--out-dir" && @i + 1 < argc) { outOverride <- next; i <- @i + 2 }
+        else if (a == "--refresh-ast") { forceRefresh <- true; i <- @i + 1 }
+        else if (a == "--help" || a == "-h") { showHelp <- true; i <- argc }
+        else { i <- @i + 1 }
+    };
+
+    if (@showHelp) {
+        printLn("Usage: objc-bindgen [--config objc-bindgen.toml] [--ast-json path] [--out-dir dir] [--refresh-ast]");
+        Ok(())
+    } else {
+    let cfgText = readFile(@configPath)?;
+    let cfg = parseBindgenConfig(cfgText)?;
+    let astPath = if (strLen(@astOverride) > 0) @astOverride else cfg.cfgAstCache;
+    let outDir = if (strLen(@outOverride) > 0) @outOverride else cfg.cfgOutDir;
+    let targetPlat = if (strStartsWith(cfg.cfgSdk, "macosx")) "macos" else "ios";
+
+    ensureAstDump(cfg, astPath, @forceRefresh)?;
+
+    let t0 = monotonicMs();
+    let ast = scanSdkAst(astPath, targetPlat)?;
+    let tScan = monotonicMs() - t0;
+    printLn(
+        "[objc-bindgen] Zero-copy mmap scanned " + astPath + " in " + intToStr(tScan) + " ms: "
+        + intToStr(vecLen(ast.astClassNames)) + " classes, "
+        + intToStr(vecLen(ast.astRawStructs)) + " structs, "
+        + intToStr(vecLen(ast.astRawEnums)) + " enums, "
+        + intToStr(@(ast.astProtocolCount)) + " protocols"
+    );
+
+    let allClasses = collectAllClasses(cfg.cfgModules);
+    let ctx = buildGenCtx(ast, cfg.cfgModulePrefix, allClasses, cfg.cfgStructs, cfg.cfgEnums, cfg.cfgProtocols);
+
+    mkdirAll(outDir)?;
+    writeFile(outDir + "/types.sdr", emitTypes(ctx))?;
+    writeFile(outDir + "/classes.sdr", emitClasses(ctx))?;
+
+    let totalMethods = cell 0;
+    let totalInits = cell 0;
+    let totalErrors = cell 0;
+    let totalBlocks = cell 0;
+    let totalExterns = cell 0;
+
+    let mCur = cell cfg.cfgModules;
+    while (match @mCur { Nil -> false, Cons(_, _) -> true }) {
+        match @mCur {
+            Cons(ms, rest) -> {
+                let (code, st) = emitFrameworkModule(ctx, ms.msTitle, ms.msClasses);
+                writeFile(outDir + "/" + ms.msName + ".sdr", code)?;
+                totalMethods <- @totalMethods + @(st.stMethods);
+                totalInits <- @totalInits + @(st.stInits);
+                totalErrors <- @totalErrors + @(st.stErrors);
+                totalBlocks <- @totalBlocks + @(st.stBlocks);
+                totalExterns <- @totalExterns + @(st.stExterns);
+                mCur <- rest
+            },
+            Nil -> (),
+        }
+    };
+
+    let tTotal = monotonicMs() - t0;
+    printLn(
+        "[objc-bindgen] Generated " + outDir + " in " + intToStr(tTotal) + " ms total: "
+        + intToStr(vecLen(ctx.gcClasses)) + " classes, "
+        + intToStr(vecLen(ctx.gcStructList)) + " structs, "
+        + intToStr(vecLen(ctx.gcEnumList)) + " enums, "
+        + intToStr(@totalMethods) + " methods (fused inits=" + intToStr(@totalInits)
+        + ", NSError->Result=" + intToStr(@totalErrors)
+        + ", blocks=" + intToStr(@totalBlocks)
+        + ", unique msgSend externs=" + intToStr(@totalExterns) + ")"
+    );
+    Ok(())
+    }
+}
+
+def main(): Result Void String = runMain()

@@ -6,14 +6,19 @@ use std.str.intToStr
 use sys.io.eprintLn
 use sys.proc.exit
 
-use sys.ffi.gcTryDeref
+use sys.gc.{tryDeref, isValid, trim}
 use objc.{
-    objcClass, objcSel, idAdopt, idAdoptOpt, idRetainOpt, idForeignPtr, withAutoreleasePool,
-    nsString, fromNSString, fromNSStringPtr,
+    Id, WeakId, NSObject, NSData,
+    objcClass, objcSel, objcReleaseRaw, idAdopt, idAdoptOpt, idRetainOpt, idForeignPtr,
+    idAdoptData, idRetainData,
+    weakId, weakIdFromPtr, weakIdFromOpt, weakIdLoad, withWeakId,
+    withAutoreleasePool,
+    nsString, fromNSString, fromNSStringPtr, fromNSDataUtf8,
     objcAllocateClass, objcAddMethodTyped, objcRegisterClass,
-    objcAttachPinned, objcGetAssocHandle, objcGetAssocPinned,
+    objcAttachPinned, objcClearAssocHandle, objcGetAssocHandle, objcGetAssocPinned,
     objcBlock0,
-    msgSend0, msgSendInt0
+    DispatchQoS, QosUtility, dispatchQueueSerial, dispatchSync, dispatchAsync,
+    msgSend0, msgSend1I64, msgSendInt0
 }
 
 extern data CGPoint { x: Float, y: Float }
@@ -22,10 +27,11 @@ extern data CGRect { origin: CGPoint, size: CGSize }
 
 extern "objc_msgSend" def msgSendValueWithRect(cls: Ptr, sel: Ptr, rect: CGRect): Ptr
 extern "objc_msgSend" def msgSendRectValue(obj: Ptr, sel: Ptr): CGRect
+extern "objc_msgSend" def msgSendDataUtf8(nsstr: ScopedPtr, sel: Ptr, enc: Int64): Ptr
 extern "dispatch_get_global_queue" def c_dispatch_global_queue(ident: Int64, flags: Int64): Ptr
 extern "dispatch_sync" def c_dispatch_sync(queue: Ptr, block: ScopedPtr): Void
 
-def gAssocKey: Ptr = ptrAllocBytes(8)
+def gAssocKey: Ptr = sys.ffi.allocBytes(8)
 
 def customComputeImp(self: Ptr, _cmd: Ptr): Int = {
     let _ = _cmd;
@@ -41,8 +47,8 @@ def customComputeImp(self: Ptr, _cmd: Ptr): Int = {
 extern init def registerSpecClass(): Void =
     match objcAllocateClass("NSObject", "SidraObjcSpecClass") {
         Some(cls) -> {
-            let imp = cFnPtrTyped(customComputeImp);
-            let _ = objcAddMethodTyped(cls, "computeValue", imp, objcMethodEncoding(imp));
+            let imp = sys.ffi.fnPtrTyped(customComputeImp);
+            let _ = objcAddMethodTyped(cls, "computeValue", imp, sys.objc.methodEncoding(imp));
             objcRegisterClass(cls)
         },
         None -> (),
@@ -74,22 +80,74 @@ def runAll(): Result Void String = withAutoreleasePool(() -> {
     // 3. Dynamic ObjC subclass registered in `extern init` + associated typed GCHandle
     let testCls = objcClass("SidraObjcSpecClass");
     let raw = msgSend0(msgSend0(testCls, objcSel("alloc")), objcSel("init"));
-    let st = cellNew(32);
+    let st = cell 32;
     let pinnedH = objcAttachPinned(raw, gAssocKey, st);
-    let liveBefore = match gcTryDeref(pinnedH) { Some(c) -> cellGet(c) == 32, None -> false };
-    assertTrue("gcTryDeref live before computeValue", liveBefore)?;
+    let liveBefore = match tryDeref(pinnedH) { Some(c) -> @c == 32, None -> false };
+    assertTrue("tryDeref live before computeValue", liveBefore)?;
     let v = msgSendInt0(raw, objcSel("computeValue"));
     let _ = idAdopt(raw);
     assertTrue("dynamic ObjC subclass + assoc typed GCHandle (got " + intToStr(v) + ")", v == 42)?;
     printLn("  [PASS] extern init dynamic ObjC subclass + auto-releasing typed GCHandle");
 
     // 4. Apple Objective-C Block executed via libdispatch `dispatch_sync`
-    let blkCounter = cellNew(0);
-    let blk = objcBlock0(() -> cellSet(blkCounter, cellGet(blkCounter) + 77));
-    let q = c_dispatch_global_queue(intToI64(0), intToI64(0));
+    let blkCounter = cell 0;
+    let blk = objcBlock0(() -> blkCounter <- @blkCounter + 77);
+    let q = c_dispatch_global_queue(0, 0);
     c_dispatch_sync(q, blk);
-    assertTrue("libdispatch Objective-C Block (got " + intToStr(cellGet(blkCounter)) + ")", cellGet(blkCounter) == 77)?;
+    assertTrue("libdispatch Objective-C Block (got " + intToStr(@blkCounter) + ")", @blkCounter == 77)?;
     printLn("  [PASS] Apple Objective-C Block executed on libdispatch queue");
+
+    // 5. WeakId cycle-free self-callback & deterministic release + objcClearAssocHandle
+    let weakRaw = msgSend0(msgSend0(testCls, objcSel("alloc")), objcSel("init"));
+    let wSelf: WeakId NSObject = weakIdFromPtr(weakRaw);
+    let selfCb = () -> { let _ = withWeakId(wSelf, (_p) -> ()); () };
+    let selfH = objcAttachPinned(weakRaw, gAssocKey, selfCb);
+    let loadedAlive = match withWeakId(wSelf, (_p) -> true) { Some(b) -> b, None -> false };
+    assertTrue("withWeakId loads Some while target alive", loadedAlive)?;
+    assertTrue("pinned handle valid before release", isValid(selfH))?;
+    objcReleaseRaw(weakRaw);
+    let loadedDead = match weakIdLoad(wSelf) { Some(_) -> false, None -> true };
+    assertTrue("WeakId loads None immediately after target dealloc (cycle-free)", loadedDead)?;
+    assertTrue("associated GCHandle auto-freed on dealloc", !isValid(selfH))?;
+    let nullWeak = weakIdFromOpt(None);
+    let nullWeakNone = match weakIdLoad(nullWeak) { None -> true, Some(_) -> false };
+    assertTrue("weakIdFromOpt(None) loads None", nullWeakNone)?;
+    let clearRaw = msgSend0(msgSend0(testCls, objcSel("alloc")), objcSel("init"));
+    let clearH = objcAttachPinned(clearRaw, gAssocKey, cell 99);
+    assertTrue("handle valid before objcClearAssocHandle", isValid(clearH))?;
+    objcClearAssocHandle(clearRaw, gAssocKey);
+    assertTrue("handle freed immediately by objcClearAssocHandle", !isValid(clearH))?;
+    objcReleaseRaw(clearRaw);
+    printLn("  [PASS] WeakId zero-cycle lifetime + withWeakId + objcClearAssocHandle");
+
+    // 6. Managed DispatchQueue (serial, per-task autoreleasepool, GC dispatch_release)
+    let serialQ = dispatchQueueSerial("sidra.objc.spec.serial", QosUtility);
+    let seqAcc = cell 0;
+    dispatchAsync(serialQ, () -> {
+        let tmp = nsString("autoreleased-on-serial-queue");
+        if (fromNSString(tmp) == "autoreleased-on-serial-queue") {
+            seqAcc <- @seqAcc + 10
+        }
+    });
+    dispatchSync(serialQ, () -> seqAcc <- @seqAcc + 32);
+    assertTrue("DispatchQueue FIFO async+sync (got " + intToStr(@seqAcc) + ")", @seqAcc == 42)?;
+    printLn("  [PASS] Managed DispatchQueue serial FIFO + autoreleasepool");
+
+    // 7. NSData real external-bytes adoption + leak-free fromNSDataUtf8
+    let srcNs = nsString("句序-NSData-UTF8");
+    let rawData = msgSendDataUtf8(srcNs, objcSel("dataUsingEncoding:"), 4);
+    let retainedData: Id NSData = idRetainData(rawData);
+    let decodedRetained = match fromNSDataUtf8(retainedData) { Some(s) -> s, None -> "" };
+    assertTrue("idRetainData + fromNSDataUtf8 CJK round-trip (got " + decodedRetained + ")", decodedRetained == "句序-NSData-UTF8")?;
+    let copiedData = msgSend0(rawData, objcSel("copy"));
+    let ownedData: Id NSData = idAdoptData(copiedData);
+    let decodedOwned = match fromNSDataUtf8(ownedData) { Some(s) -> s, None -> "" };
+    assertTrue("idAdoptData + fromNSDataUtf8 CJK round-trip (got " + decodedOwned + ")", decodedOwned == "句序-NSData-UTF8")?;
+    let wStrong = weakId(ownedData);
+    let wStrongOk = match weakIdLoad(wStrong) { Some(_) -> true, None -> false };
+    assertTrue("weakId(Id) loads Some while alive", wStrongOk)?;
+    trim();
+    printLn("  [PASS] idAdoptData + idRetainData + fromNSDataUtf8 round-trip");
 
     Ok(())
 })

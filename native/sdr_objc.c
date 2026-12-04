@@ -19,6 +19,7 @@ extern void gc_handle_free(int64_t handle);
 
 #if defined(__APPLE__)
 
+#include <dispatch/dispatch.h>
 #include <objc/message.h>
 #include <objc/objc.h>
 #include <objc/runtime.h>
@@ -26,6 +27,9 @@ extern void gc_handle_free(int64_t handle);
 
 extern void *objc_retain(void *obj);
 extern void objc_release(void *obj);
+extern id objc_initWeak(id *location, id val);
+extern id objc_loadWeakRetained(id *location);
+extern void objc_destroyWeak(id *location);
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 
@@ -57,6 +61,62 @@ void *sdr_objc_adopt_foreign(void *obj, int64_t external_bytes)
     if (obj == NULL) return gc_foreign_ptr_new(NULL, NULL, 0);
     return gc_foreign_ptr_new(obj, (gc_cleanup_fn)objc_release,
                               external_bytes > 0 ? (size_t)external_bytes : 0);
+}
+
+static void sdr_weak_cell_cleanup(void *p)
+{
+    if (p != NULL) {
+        objc_destroyWeak((id *)p);
+        free(p);
+    }
+}
+
+void *sdr_objc_weak_new(void *obj)
+{
+    if (obj == NULL) return gc_foreign_ptr_new(NULL, NULL, 0);
+    id *slot = (id *)calloc(1, sizeof(id));
+    if (slot == NULL) abort();
+    objc_initWeak(slot, (id)obj);
+    return gc_foreign_ptr_new(slot, sdr_weak_cell_cleanup, sizeof(id));
+}
+
+void *sdr_objc_weak_load(void *slot)
+{
+    if (slot == NULL) return NULL;
+    return (void *)objc_loadWeakRetained((id *)slot);
+}
+
+void *sdr_objc_adopt_nsdata(void *obj)
+{
+    if (obj == NULL) return gc_foreign_ptr_new(NULL, NULL, 0);
+    SEL lenSel = sel_registerName("length");
+    typedef uint64_t (*len_fn)(id, SEL);
+    uint64_t n = ((len_fn)objc_msgSend)((id)obj, lenSel);
+    return gc_foreign_ptr_new(obj, (gc_cleanup_fn)objc_release, 64 + (size_t)n);
+}
+
+void *sdr_objc_retain_nsdata(void *obj)
+{
+    if (obj == NULL) return gc_foreign_ptr_new(NULL, NULL, 0);
+    objc_retain(obj);
+    SEL lenSel = sel_registerName("length");
+    typedef uint64_t (*len_fn)(id, SEL);
+    uint64_t n = ((len_fn)objc_msgSend)((id)obj, lenSel);
+    return gc_foreign_ptr_new(obj, (gc_cleanup_fn)objc_release, 64 + (size_t)n);
+}
+
+void *sdr_objc_nsstring_from_utf8_data(void *nsdata)
+{
+    if (nsdata == NULL) return NULL;
+    Class nsStrCls = objc_getClass("NSString");
+    if (nsStrCls == Nil) return NULL;
+    typedef id (*alloc_fn)(id, SEL);
+    typedef id (*init_fn)(id, SEL, id, uint64_t);
+    id alloc = ((alloc_fn)objc_msgSend)((id)nsStrCls, sel_registerName("alloc"));
+    if (alloc == nil) return NULL;
+    /* NSUTF8StringEncoding == 4 */
+    id s = ((init_fn)objc_msgSend)(alloc, sel_registerName("initWithData:encoding:"), (id)nsdata, 4ULL);
+    return (void *)s;
 }
 
 void *sdr_objc_nsstring_from_utf8(const char *utf8)
@@ -134,17 +194,26 @@ static void init_assoc_box_class(void)
 
 void sdr_objc_set_associated_handle(void *obj, const void *key, int64_t handle)
 {
-    if (obj == NULL || key == NULL) return;
+    if (obj == NULL || key == NULL) {
+        if (handle != 0) gc_handle_free(handle);
+        return;
+    }
     if (handle == 0) {
         objc_setAssociatedObject((id)obj, key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
     pthread_once(&g_assoc_box_once, init_assoc_box_class);
-    if (g_assoc_box_cls == Nil || g_assoc_box_ivar == NULL) return;
+    if (g_assoc_box_cls == Nil || g_assoc_box_ivar == NULL) {
+        gc_handle_free(handle);
+        return;
+    }
     typedef id (*alloc_fn)(id, SEL);
     id box = ((alloc_fn)objc_msgSend)((id)g_assoc_box_cls, sel_registerName("alloc"));
     box = ((alloc_fn)objc_msgSend)(box, sel_registerName("init"));
-    if (box == nil) return;
+    if (box == nil) {
+        gc_handle_free(handle);
+        return;
+    }
     ptrdiff_t off = ivar_getOffset(g_assoc_box_ivar);
     *(int64_t *)((char *)box + off) = handle;
     objc_setAssociatedObject((id)obj, key, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -250,40 +319,50 @@ static void sdr_blk_inv_0(void *blk)
 {
     sdr_block_state_t *st = ((sdr_block_literal_t *)blk)->state;
     if (st == NULL || st->trampoline == NULL) return;
+    void *pool = objc_autoreleasePoolPush();
     typedef void (*cb_t)(int64_t);
     ((cb_t)st->trampoline)(st->gc_handle);
+    objc_autoreleasePoolPop(pool);
 }
 
 static void sdr_blk_inv_1p(void *blk, void *a0)
 {
     sdr_block_state_t *st = ((sdr_block_literal_t *)blk)->state;
     if (st == NULL || st->trampoline == NULL) return;
+    void *pool = objc_autoreleasePoolPush();
     typedef void (*cb_t)(int64_t, void *);
     ((cb_t)st->trampoline)(st->gc_handle, a0);
+    objc_autoreleasePoolPop(pool);
 }
 
 static void sdr_blk_inv_2p(void *blk, void *a0, void *a1)
 {
     sdr_block_state_t *st = ((sdr_block_literal_t *)blk)->state;
     if (st == NULL || st->trampoline == NULL) return;
+    void *pool = objc_autoreleasePoolPush();
     typedef void (*cb_t)(int64_t, void *, void *);
     ((cb_t)st->trampoline)(st->gc_handle, a0, a1);
+    objc_autoreleasePoolPop(pool);
 }
 
 static void sdr_blk_inv_1i64(void *blk, int64_t a0)
 {
     sdr_block_state_t *st = ((sdr_block_literal_t *)blk)->state;
     if (st == NULL || st->trampoline == NULL) return;
+    void *pool = objc_autoreleasePoolPush();
     typedef void (*cb_t)(int64_t, int64_t);
     ((cb_t)st->trampoline)(st->gc_handle, a0);
+    objc_autoreleasePoolPop(pool);
 }
 
 static void sdr_blk_inv_1b(void *blk, bool a0)
 {
     sdr_block_state_t *st = ((sdr_block_literal_t *)blk)->state;
     if (st == NULL || st->trampoline == NULL) return;
+    void *pool = objc_autoreleasePoolPush();
     typedef void (*cb_t)(int64_t, int32_t);
     ((cb_t)st->trampoline)(st->gc_handle, a0 ? 1 : 0);
+    objc_autoreleasePoolPop(pool);
 }
 
 void *sdr_objc_block_new_0(void *trampoline, int64_t gc_handle)
@@ -323,23 +402,144 @@ int64_t sdr_objc_block_get_handle(void *blk)
     return st != NULL ? st->gc_handle : 0;
 }
 
+/* ---- Grand Central Dispatch (GC-managed DispatchQueue + per-task @autoreleasepool) ---- */
+
+typedef struct sdr_gcd_task {
+    void (*trampoline)(int64_t);
+    int64_t gc_handle;
+} sdr_gcd_task_t;
+
+static void sdr_gcd_invoke_and_free(void *ctx)
+{
+    sdr_gcd_task_t *t = (sdr_gcd_task_t *)ctx;
+    if (t == NULL) return;
+    void (*tramp)(int64_t) = t->trampoline;
+    int64_t h = t->gc_handle;
+    free(t);
+    void *pool = objc_autoreleasePoolPush();
+    if (tramp != NULL) {
+        tramp(h);
+    }
+    objc_autoreleasePoolPop(pool);
+    if (h != 0) {
+        gc_handle_free(h);
+    }
+}
+
+static void sdr_dispatch_queue_release(void *q)
+{
+    if (q != NULL) {
+        dispatch_release((dispatch_queue_t)q);
+    }
+}
+
+void *sdr_objc_dispatch_queue_serial_new(const char *label, int32_t qos_class)
+{
+    qos_class_t qos = QOS_CLASS_UTILITY;
+    switch (qos_class) {
+        case 0: qos = QOS_CLASS_BACKGROUND; break;
+        case 1: qos = QOS_CLASS_UTILITY; break;
+        case 2: qos = QOS_CLASS_DEFAULT; break;
+        case 3: qos = QOS_CLASS_USER_INITIATED; break;
+        case 4: qos = QOS_CLASS_USER_INTERACTIVE; break;
+        default: qos = QOS_CLASS_UTILITY; break;
+    }
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_autorelease_frequency(
+        DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM
+    );
+    attr = dispatch_queue_attr_make_with_qos_class(attr, qos, 0);
+    dispatch_queue_t q = dispatch_queue_create(label != NULL ? label : "sidra.serial", attr);
+    if (q == NULL) return gc_foreign_ptr_new(NULL, NULL, 0);
+    return gc_foreign_ptr_new((void *)q, sdr_dispatch_queue_release, 256);
+}
+
+void sdr_objc_dispatch_main_async(void *trampoline, int64_t gc_handle)
+{
+    sdr_gcd_task_t *t = (sdr_gcd_task_t *)malloc(sizeof(sdr_gcd_task_t));
+    if (t == NULL) {
+        if (gc_handle != 0) gc_handle_free(gc_handle);
+        return;
+    }
+    t->trampoline = (void (*)(int64_t))trampoline;
+    t->gc_handle = gc_handle;
+    dispatch_async_f(dispatch_get_main_queue(), t, sdr_gcd_invoke_and_free);
+}
+
+void sdr_objc_dispatch_main_after_ms(int64_t delay_ms, void *trampoline, int64_t gc_handle)
+{
+    sdr_gcd_task_t *t = (sdr_gcd_task_t *)malloc(sizeof(sdr_gcd_task_t));
+    if (t == NULL) {
+        if (gc_handle != 0) gc_handle_free(gc_handle);
+        return;
+    }
+    t->trampoline = (void (*)(int64_t))trampoline;
+    t->gc_handle = gc_handle;
+    int64_t ns = (delay_ms > 0 ? delay_ms : 0) * 1000000LL;
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, ns), dispatch_get_main_queue(), t, sdr_gcd_invoke_and_free);
+}
+
+void sdr_objc_dispatch_async_on(void *queue, void *trampoline, int64_t gc_handle)
+{
+    if (queue == NULL) {
+        sdr_objc_dispatch_main_async(trampoline, gc_handle);
+        return;
+    }
+    sdr_gcd_task_t *t = (sdr_gcd_task_t *)malloc(sizeof(sdr_gcd_task_t));
+    if (t == NULL) {
+        if (gc_handle != 0) gc_handle_free(gc_handle);
+        return;
+    }
+    t->trampoline = (void (*)(int64_t))trampoline;
+    t->gc_handle = gc_handle;
+    dispatch_async_f((dispatch_queue_t)queue, t, sdr_gcd_invoke_and_free);
+}
+
+void sdr_objc_dispatch_sync_on(void *queue, void *trampoline, int64_t gc_handle)
+{
+    if (queue == NULL) {
+        void *pool = objc_autoreleasePoolPush();
+        if (trampoline != NULL) ((void (*)(int64_t))trampoline)(gc_handle);
+        objc_autoreleasePoolPop(pool);
+        if (gc_handle != 0) gc_handle_free(gc_handle);
+        return;
+    }
+    sdr_gcd_task_t *t = (sdr_gcd_task_t *)malloc(sizeof(sdr_gcd_task_t));
+    if (t == NULL) {
+        if (gc_handle != 0) gc_handle_free(gc_handle);
+        return;
+    }
+    t->trampoline = (void (*)(int64_t))trampoline;
+    t->gc_handle = gc_handle;
+    dispatch_sync_f((dispatch_queue_t)queue, t, sdr_gcd_invoke_and_free);
+}
+
 #else
 
 void *sdr_objc_autorelease_push(void) { return NULL; }
 void sdr_objc_autorelease_pop(void *pool) { (void)pool; }
 void *sdr_objc_retain_foreign(void *obj, int64_t external_bytes) { (void)obj; (void)external_bytes; return NULL; }
 void *sdr_objc_adopt_foreign(void *obj, int64_t external_bytes) { (void)obj; (void)external_bytes; return NULL; }
+void *sdr_objc_weak_new(void *obj) { (void)obj; return NULL; }
+void *sdr_objc_weak_load(void *slot) { (void)slot; return NULL; }
+void *sdr_objc_adopt_nsdata(void *obj) { (void)obj; return NULL; }
+void *sdr_objc_retain_nsdata(void *obj) { (void)obj; return NULL; }
 void *sdr_objc_nsstring_from_utf8(const char *utf8) { (void)utf8; return NULL; }
+void *sdr_objc_nsstring_from_utf8_data(void *nsdata) { (void)nsdata; return NULL; }
 const char *sdr_objc_nsstring_to_utf8(void *nsstr) { (void)nsstr; return ""; }
 int32_t sdr_objc_add_protocol(void *cls, const char *proto_name) { (void)cls; (void)proto_name; return 0; }
-void sdr_objc_set_associated_handle(void *obj, const void *key, int64_t handle) { (void)obj; (void)key; (void)handle; }
+void sdr_objc_set_associated_handle(void *obj, const void *key, int64_t handle) { (void)obj; (void)key; if (handle != 0) gc_handle_free(handle); }
 int64_t sdr_objc_get_associated_handle(void *obj, const void *key) { (void)obj; (void)key; return 0; }
-void *sdr_objc_block_new_0(void *trampoline, int64_t gc_handle) { (void)trampoline; (void)gc_handle; return NULL; }
-void *sdr_objc_block_new_1p(void *trampoline, int64_t gc_handle) { (void)trampoline; (void)gc_handle; return NULL; }
-void *sdr_objc_block_new_2p(void *trampoline, int64_t gc_handle) { (void)trampoline; (void)gc_handle; return NULL; }
-void *sdr_objc_block_new_1i64(void *trampoline, int64_t gc_handle) { (void)trampoline; (void)gc_handle; return NULL; }
-void *sdr_objc_block_new_1b(void *trampoline, int64_t gc_handle) { (void)trampoline; (void)gc_handle; return NULL; }
-void *sdr_objc_block_new_custom(void *custom_invoke, int64_t gc_handle) { (void)custom_invoke; (void)gc_handle; return NULL; }
+void *sdr_objc_block_new_0(void *trampoline, int64_t gc_handle) { (void)trampoline; if (gc_handle != 0) gc_handle_free(gc_handle); return NULL; }
+void *sdr_objc_block_new_1p(void *trampoline, int64_t gc_handle) { (void)trampoline; if (gc_handle != 0) gc_handle_free(gc_handle); return NULL; }
+void *sdr_objc_block_new_2p(void *trampoline, int64_t gc_handle) { (void)trampoline; if (gc_handle != 0) gc_handle_free(gc_handle); return NULL; }
+void *sdr_objc_block_new_1i64(void *trampoline, int64_t gc_handle) { (void)trampoline; if (gc_handle != 0) gc_handle_free(gc_handle); return NULL; }
+void *sdr_objc_block_new_1b(void *trampoline, int64_t gc_handle) { (void)trampoline; if (gc_handle != 0) gc_handle_free(gc_handle); return NULL; }
+void *sdr_objc_block_new_custom(void *custom_invoke, int64_t gc_handle) { (void)custom_invoke; if (gc_handle != 0) gc_handle_free(gc_handle); return NULL; }
 int64_t sdr_objc_block_get_handle(void *blk) { (void)blk; return 0; }
+void *sdr_objc_dispatch_queue_serial_new(const char *label, int32_t qos_class) { (void)label; (void)qos_class; return NULL; }
+void sdr_objc_dispatch_main_async(void *trampoline, int64_t gc_handle) { (void)trampoline; if (gc_handle != 0) gc_handle_free(gc_handle); }
+void sdr_objc_dispatch_main_after_ms(int64_t delay_ms, void *trampoline, int64_t gc_handle) { (void)delay_ms; (void)trampoline; if (gc_handle != 0) gc_handle_free(gc_handle); }
+void sdr_objc_dispatch_async_on(void *queue, void *trampoline, int64_t gc_handle) { (void)queue; (void)trampoline; if (gc_handle != 0) gc_handle_free(gc_handle); }
+void sdr_objc_dispatch_sync_on(void *queue, void *trampoline, int64_t gc_handle) { (void)queue; (void)trampoline; if (gc_handle != 0) gc_handle_free(gc_handle); }
 
 #endif

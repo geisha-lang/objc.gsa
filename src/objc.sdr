@@ -5,6 +5,7 @@
 /// typechecking remains portable.
 
 use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecLen, vecPush, vecGet}
 use std.generic.{
     Prod, Field, CStruct, Proxy,
     labelName, proxyOf, proxyField, proxyCStruct, proxyCStructLabel, proxyProdL, proxyProdR
@@ -41,6 +42,23 @@ pub data NSString { NSStringTag }
 /// Phantom marker for `NSData`.
 pub data NSData { NSDataTag }
 
+/// Deterministic, LIFO, idempotent teardown scope bound to an Objective-C owner (via `objcScopeAttach`)
+/// or disposed explicitly via `objcScopeDispose`.
+///
+/// Use `ObjcScope` so child associated GC handles, weak cleanups, and `+1` ObjC resources are
+/// deterministically torn down when their logical owner deallocates — even if an intermediate or
+/// system-owned ObjC object (such as a buggy OS container view) never deallocates.
+pub data ObjcScope {
+    osDisposed: Cell Bool,
+    osCleanups: Cell (Vec (() -> Void)),
+}
+
+/// Lightweight test/diagnostic probe observing whether an Objective-C instance has deallocated.
+pub data DeallocProbe {
+    dpDeallocated: Cell Bool,
+    dpWeak: WeakId NSObject,
+}
+
 extern "objc_getClass" def c_objc_getClass(name: String): Ptr
 extern "objc_getClass" def c_objc_getClassOpt(name: String): Option Ptr
 extern "sel_registerName" def c_sel_registerName(name: String): Ptr
@@ -69,6 +87,9 @@ def c_objc_add_protocol(cls: Ptr, protoName: String): Int = i32ToInt(c_raw_objc_
 extern "sdr_objc_set_associated_handle" def c_objc_set_assoc_handle(obj: Ptr, key: Ptr, handle: Int64): Void
 extern "sdr_objc_get_associated_handle" def c_objc_get_assoc_handle(obj: Ptr, key: Ptr): Int64
 extern "sdr_objc_get_associated_handle" def c_objc_get_assoc_pinned(obj: Ptr, key: Ptr): GCHandle a
+extern "sdr_objc_add_dealloc_hook" def c_objc_add_dealloc_hook(obj: Ptr, tramp: Ptr, handle: Int64): Void
+extern noalloc "sdr_objc_ptr_is_null" def c_objc_ptr_is_null(p: Ptr): Int32
+extern "gc_handle_free" def c_gc_handle_free(handle: Int64): Void
 
 extern noalloc "sdr_objc_block_new_0" def c_block_new_0(tramp: Ptr, handle: Int64): ForeignPtr
 extern noalloc "sdr_objc_block_new_1p" def c_block_new_1p(tramp: Ptr, handle: Int64): ForeignPtr
@@ -515,6 +536,123 @@ def __sdrBlkTramp0(h: GCHandle (() -> Void)): Void = {
     let f = sys.gc.deref(h);
     f()
 }
+
+def ptrIsNull(p: Ptr): Bool = i32ToInt(c_objc_ptr_is_null(p)) != 0
+
+/// Register a Sidra cleanup callback to run inside an `@autoreleasepool` when Objective-C object `obj`
+/// deallocates. Multiple hooks on the same `obj` fire in LIFO order without overwriting each other.
+/// `cb` must not capture a strong `Id` to `obj` itself (use `WeakId` or raw `Ptr`).
+pub def objcOnDealloc(obj: Ptr, cb: () -> Void): Void =
+    if (!ptrIsNull(obj)) {
+        c_objc_add_dealloc_hook(obj, sys.ffi.fnPtrRaw(sys.ffi.fnPtrTyped(__sdrBlkTramp0)), sys.gc.raw(sys.gc.pin(cb)))
+    }
+
+/// Create a fresh `ObjcScope` teardown bag.
+pub def objcScopeNew(): ObjcScope =
+    ObjcScope { osDisposed: cell false, osCleanups: cell (vecNew()) }
+
+/// Return `true` if `scope` has already been disposed.
+pub def objcScopeIsDisposed(scope: ObjcScope): Bool = @scope.osDisposed
+
+/// Register a cleanup closure to run in LIFO order when `scope` is disposed.
+/// If `scope` is already disposed, runs `cleanup` immediately.
+pub def objcScopeOnDispose(scope: ObjcScope, cleanup: () -> Void): Void =
+    if (@scope.osDisposed) cleanup()
+    else vecPush(@scope.osCleanups, cleanup)
+
+/// Deterministically run all registered cleanups in LIFO order inside an `@autoreleasepool` and clear
+/// all retained cleanup closures. Idempotent and safe against re-entrant calls.
+pub def objcScopeDispose(scope: ObjcScope): Void =
+    if (!@scope.osDisposed) {
+        scope.osDisposed <- true;
+        let hooks = @scope.osCleanups;
+        scope.osCleanups <- vecNew();
+        withAutoreleasePool(() -> {
+            let i = cell (vecLen(hooks) - 1);
+            while (@i >= 0) {
+                match vecGet(hooks, @i) { Some(fn) -> fn(), None -> () };
+                i <- @i - 1
+            }
+        })
+    }
+
+/// Attach `scope` to Objective-C `owner` so `objcScopeDispose(scope)` runs automatically when `owner`
+/// deallocates. If `owner` is null, disposes `scope` immediately.
+pub def objcScopeAttach(owner: Ptr, scope: ObjcScope): Void =
+    if (ptrIsNull(owner)) objcScopeDispose(scope)
+    else objcOnDealloc(owner, () -> objcScopeDispose(scope))
+
+/// Register a use-after-free-safe cleanup on `scope` targeting `obj`: when `scope` disposes, runs
+/// `cleanup(p)` only if `obj` is still alive (checked atomically via `WeakId`).
+pub def objcScopeWithWeak(scope: ObjcScope, obj: Ptr, cleanup: Ptr -> Void): Void =
+    if (!ptrIsNull(obj)) {
+        let w: WeakId NSObject = weakIdFromPtr(obj);
+        objcScopeOnDispose(scope, () -> { let _ = withWeakId(w, cleanup); () })
+    }
+
+/// Pin `val`, attach it to `obj` under `key`, and register a `WeakId`-guarded `objcClearAssocHandle`
+/// on `scope` so the Sidra GC root is deterministically unpinned when `scope` disposes even if `obj`
+/// itself stays alive.
+pub def objcScopePinAssoc(scope: ObjcScope, obj: Ptr, key: Ptr, val: a): GCHandle a = {
+    let h = sys.gc.pin(val);
+    if (@scope.osDisposed || ptrIsNull(obj) || ptrIsNull(key)) {
+        sys.gc.unpin(h);
+        h
+    } else {
+        c_objc_set_assoc_handle(obj, key, sys.gc.raw(h));
+        objcScopeWithWeak(scope, obj, (p) -> objcClearAssocHandle(p, key));
+        h
+    }
+}
+
+/// Attach a raw GC handle to `obj` under `key` and register a `WeakId`-guarded `objcClearAssocHandle`
+/// on `scope`. Frees `handle` immediately if `scope` is already disposed or `obj`/`key` is null.
+pub def objcScopeSetAssocHandle(scope: ObjcScope, obj: Ptr, key: Ptr, handle: Int64): Void =
+    if (@scope.osDisposed || ptrIsNull(obj) || ptrIsNull(key)) {
+        if (handle != 0) c_gc_handle_free(handle)
+    } else {
+        c_objc_set_assoc_handle(obj, key, handle);
+        objcScopeWithWeak(scope, obj, (p) -> objcClearAssocHandle(p, key))
+    }
+
+/// Adopt a `+1` Objective-C object `raw` into `scope` so `objcReleaseRaw(raw)` is called
+/// deterministically when `scope` disposes (without waiting for GC finalization), returning a `WeakId a`.
+pub def objcScopeAdopt(scope: ObjcScope, raw: Ptr): WeakId a =
+    if (ptrIsNull(raw)) weakIdFromOpt(None)
+    else if (@scope.osDisposed) {
+        objcReleaseRaw(raw);
+        weakIdFromOpt(None)
+    } else {
+        let w: WeakId a = weakIdFromPtr(raw);
+        objcScopeOnDispose(scope, () -> objcReleaseRaw(raw));
+        w
+    }
+
+/// Retain a borrowed `+0` Objective-C object `raw` into `scope` so `objcReleaseRaw(raw)` is called
+/// deterministically when `scope` disposes, returning a `WeakId a`.
+pub def objcScopeRetain(scope: ObjcScope, raw: Ptr): WeakId a =
+    if (ptrIsNull(raw) || @scope.osDisposed) weakIdFromOpt(None)
+    else {
+        let _ = objcRetainRaw(raw);
+        objcScopeAdopt(scope, raw)
+    }
+
+/// Create a `DeallocProbe` observing Objective-C object `obj` (returns an already-deallocated probe for null).
+pub def objcDeallocProbe(obj: Ptr): DeallocProbe =
+    if (ptrIsNull(obj)) DeallocProbe { dpDeallocated: cell true, dpWeak: weakIdFromOpt(None) }
+    else {
+        let dead = cell false;
+        objcOnDealloc(obj, () -> dead <- true);
+        DeallocProbe { dpDeallocated: dead, dpWeak: weakIdFromPtr(obj) }
+    }
+
+/// Return `true` once the probed Objective-C object's `dealloc` has run.
+pub def probeIsDeallocated(p: DeallocProbe): Bool = @p.dpDeallocated
+
+/// Return `true` if the probed Objective-C object has not deallocated and can still be weakly loaded.
+/// Uses `withWeakId` so probing never extends the target's ObjC lifetime into the Sidra GC heap.
+pub def probeIsAlive(p: DeallocProbe): Bool =
+    !@p.dpDeallocated && match withWeakId(p.dpWeak, (_p) -> true) { Some(_) -> true, None -> false }
 
 def __sdrBlkTramp1Ptr(h: GCHandle (Ptr -> Void), a0: Ptr): Void = {
     let f = sys.gc.deref(h);

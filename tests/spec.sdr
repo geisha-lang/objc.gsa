@@ -9,7 +9,7 @@ use sys.proc.exit
 
 use sys.gc.{tryDeref, isValid, trim}
 use objc.{
-    Id, WeakId, NSObject, NSData,
+    Id, WeakId, NSObject, NSData, ObjcScope, DeallocProbe,
     ObjcEncode, ObjcReturn, ObjcPtrLike, ObjcMethodSig, ObjcFields,
     objcEncode, objcEncodeReturn, objcMethodEncoding, objcMethodEncodingProxy,
     objcClass, objcSel, objcReleaseRaw, idAdopt, idAdoptOpt, idRetainOpt, idForeignPtr,
@@ -19,6 +19,9 @@ use objc.{
     nsString, fromNSString, fromNSStringPtr, fromNSDataUtf8,
     objcAllocateClass, objcAddMethodTyped, objcAddMethodAuto, objcRegisterClass,
     objcAttachPinned, objcClearAssocHandle, objcGetAssocHandle, objcGetAssocPinned,
+    objcOnDealloc, objcScopeNew, objcScopeIsDisposed, objcScopeOnDispose, objcScopeDispose,
+    objcScopeAttach, objcScopeWithWeak, objcScopePinAssoc, objcScopeAdopt, objcScopeRetain,
+    objcDeallocProbe, probeIsDeallocated, probeIsAlive,
     objcBlock0,
     DispatchQoS, QosUtility, dispatchQueueSerial, dispatchSync, dispatchAsync,
     msgSend0, msgSend1I64, msgSendInt0
@@ -217,6 +220,77 @@ def runAll(): Result Void String = withAutoreleasePool(() -> {
     assertTrue("weakId(Id) loads Some while alive", wStrongOk)?;
     trim();
     printLn("  [PASS] idAdoptData + idRetainData + fromNSDataUtf8 round-trip");
+
+    // 8. objcOnDealloc (multi-hook LIFO), ObjcScope (attached, immortal-child unpin, UAF-safe weak, adopt/retain), DeallocProbe
+    let hookOrder = cell 0;
+    let hookObj = msgSend0(msgSend0(testCls, objcSel("alloc")), objcSel("init"));
+    let hookProbe: DeallocProbe = objcDeallocProbe(hookObj);
+    objcOnDealloc(hookObj, () -> hookOrder <- @hookOrder * 10 + 1);
+    objcOnDealloc(hookObj, () -> hookOrder <- @hookOrder * 10 + 2);
+    assertTrue("probeIsAlive true before release", probeIsAlive(hookProbe) && !probeIsDeallocated(hookProbe))?;
+    objcReleaseRaw(hookObj);
+    assertTrue("probeIsDeallocated true after release", probeIsDeallocated(hookProbe) && !probeIsAlive(hookProbe))?;
+    assertTrue("multiple objcOnDealloc hooks fire LIFO (got " + intToStr(@hookOrder) + ")", @hookOrder == 21)?;
+    assertTrue("objcDeallocProbe(null) is immediately deallocated", probeIsDeallocated(objcDeallocProbe(objcClass("__SidraNonExistentClass__"))))?;
+
+    // Owner-attached ObjcScope tearing down:
+    // (a) immortal child whose ObjC refcount never drops to 0 (simulates iOS 26/27 UIInputView bug)
+    // (b) early-freed child (verifies WeakId UAF-safety)
+    // (c) scope-adopted +1 ObjC object (deterministic release without waiting for GC)
+    // (d) scope-retained +0 ObjC object
+    let scopeOrder = cell 0;
+    let owner = msgSend0(msgSend0(testCls, objcSel("alloc")), objcSel("init"));
+    let immortalChild = msgSend0(msgSend0(testCls, objcSel("alloc")), objcSel("init"));
+    let earlyChild = msgSend0(msgSend0(testCls, objcSel("alloc")), objcSel("init"));
+    let adoptedChild = msgSend0(msgSend0(testCls, objcSel("alloc")), objcSel("init"));
+    let retainedChild = msgSend0(msgSend0(testCls, objcSel("alloc")), objcSel("init"));
+    let ownerProbe = objcDeallocProbe(owner);
+    let immortalProbe = objcDeallocProbe(immortalChild);
+    let earlyProbe = objcDeallocProbe(earlyChild);
+    let adoptedProbe = objcDeallocProbe(adoptedChild);
+    let retainedProbe = objcDeallocProbe(retainedChild);
+
+    let sc: ObjcScope = objcScopeNew();
+    objcScopeAttach(owner, sc);
+    objcScopeOnDispose(sc, () -> scopeOrder <- @scopeOrder * 10 + 1);
+    let immortalH = objcScopePinAssoc(sc, immortalChild, gAssocKey, cell 123);
+    let earlyH = objcScopePinAssoc(sc, earlyChild, gAssocKey, cell 456);
+    let weakSkipCalled = cell false;
+    objcScopeWithWeak(sc, earlyChild, (_p) -> weakSkipCalled <- true);
+    let weakHitCalled = cell false;
+    objcScopeWithWeak(sc, immortalChild, (_p) -> weakHitCalled <- true);
+    let adoptedW: WeakId NSObject = objcScopeAdopt(sc, adoptedChild);
+    let retainedW: WeakId NSObject = objcScopeRetain(sc, retainedChild);
+    objcReleaseRaw(retainedChild); // scope now holds the sole remaining +1 retain
+    objcScopeOnDispose(sc, () -> scopeOrder <- @scopeOrder * 10 + 2);
+
+    // Free earlyChild BEFORE owner deallocates
+    objcReleaseRaw(earlyChild);
+    assertTrue("earlyChild deallocated early", probeIsDeallocated(earlyProbe) && !isValid(earlyH))?;
+    assertTrue("immortalH, adoptedChild, retainedChild alive before owner dealloc",
+        isValid(immortalH) && probeIsAlive(adoptedProbe) && probeIsAlive(retainedProbe))?;
+
+    // Release owner -> ObjcScope auto-disposes LIFO
+    objcReleaseRaw(owner);
+    assertTrue("owner deallocated & scope disposed", probeIsDeallocated(ownerProbe) && objcScopeIsDisposed(sc))?;
+    assertTrue("ObjcScope cleanups ran LIFO (got " + intToStr(@scopeOrder) + ")", @scopeOrder == 21)?;
+    assertTrue("immortalChild still alive in ObjC, yet its GC handle was forcefully unpinned",
+        probeIsAlive(immortalProbe) && !isValid(immortalH) && @weakHitCalled)?;
+    assertTrue("earlyChild weak cleanup safely skipped without UAF", !@weakSkipCalled)?;
+    assertTrue("objcScopeAdopt & objcScopeRetain deterministically released targets",
+        probeIsDeallocated(adoptedProbe) && probeIsDeallocated(retainedProbe))?;
+    let adoptedDead = match weakIdLoad(adoptedW) { None -> true, Some(_) -> false };
+    let retainedDead = match weakIdLoad(retainedW) { None -> true, Some(_) -> false };
+    assertTrue("weak handles to scope-owned targets now None", adoptedDead && retainedDead)?;
+    // Idempotent second dispose + immediate execution when registering on disposed scope
+    objcScopeDispose(sc);
+    assertTrue("objcScopeDispose is idempotent", @scopeOrder == 21)?;
+    let lateCalled = cell false;
+    objcScopeOnDispose(sc, () -> lateCalled <- true);
+    assertTrue("objcScopeOnDispose on disposed scope runs immediately", @lateCalled)?;
+    objcReleaseRaw(immortalChild);
+    assertTrue("immortalChild finally deallocated", probeIsDeallocated(immortalProbe))?;
+    printLn("  [PASS] objcOnDealloc + ObjcScope (LIFO/WeakId/immortal-child/adopt/retain) + DeallocProbe");
 
     Ok(())
 })

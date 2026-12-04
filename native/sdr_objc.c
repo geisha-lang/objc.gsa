@@ -17,6 +17,11 @@ typedef void (*gc_cleanup_fn)(void *arg);
 extern void *gc_foreign_ptr_new(void *raw_ptr, gc_cleanup_fn fn, size_t external_bytes);
 extern void gc_handle_free(int64_t handle);
 
+int32_t sdr_objc_ptr_is_null(const void *p)
+{
+    return p == NULL ? 1 : 0;
+}
+
 #if defined(__APPLE__)
 
 #include <dispatch/dispatch.h>
@@ -229,6 +234,113 @@ int64_t sdr_objc_get_associated_handle(void *obj, const void *key)
     if (box == nil) return 0;
     ptrdiff_t off = ivar_getOffset(g_assoc_box_ivar);
     return *(int64_t *)((char *)box + off);
+}
+
+/* ---- Multi-hook LIFO Dealloc Callback Box (objcOnDealloc / ObjcScope / DeallocProbe) ---- */
+
+typedef struct sdr_dealloc_hook_node {
+    void (*trampoline)(int64_t);
+    int64_t gc_handle;
+    struct sdr_dealloc_hook_node *next;
+} sdr_dealloc_hook_node_t;
+
+static pthread_once_t g_dealloc_box_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_dealloc_box_mu = PTHREAD_MUTEX_INITIALIZER;
+static Class g_dealloc_box_cls = Nil;
+static Ivar g_dealloc_box_ivar = NULL;
+static char g_dealloc_hook_assoc_key = 0;
+
+static void sdr_dealloc_box_dealloc(id self, SEL _cmd)
+{
+    sdr_dealloc_hook_node_t *head = NULL;
+    if (g_dealloc_box_ivar != NULL) {
+        ptrdiff_t off = ivar_getOffset(g_dealloc_box_ivar);
+        pthread_mutex_lock(&g_dealloc_box_mu);
+        sdr_dealloc_hook_node_t **slot = (sdr_dealloc_hook_node_t **)((char *)self + off);
+        head = *slot;
+        *slot = NULL;
+        pthread_mutex_unlock(&g_dealloc_box_mu);
+    }
+    if (head != NULL) {
+        void *pool = objc_autoreleasePoolPush();
+        while (head != NULL) {
+            sdr_dealloc_hook_node_t *cur = head;
+            head = cur->next;
+            void (*tramp)(int64_t) = cur->trampoline;
+            int64_t h = cur->gc_handle;
+            free(cur);
+            if (tramp != NULL) {
+                tramp(h);
+            }
+            if (h != 0) {
+                gc_handle_free(h);
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+    struct objc_super sup;
+    sup.receiver = self;
+    sup.super_class = objc_getClass("NSObject");
+    typedef void (*super_fn)(struct objc_super *, SEL);
+    ((super_fn)objc_msgSendSuper)(&sup, _cmd);
+}
+
+static void init_dealloc_box_class(void)
+{
+    Class nsObj = objc_getClass("NSObject");
+    if (nsObj == Nil) return;
+    Class cls = objc_allocateClassPair(nsObj, "SidraDeallocHookBox", 0);
+    if (cls == Nil) {
+        g_dealloc_box_cls = objc_getClass("SidraDeallocHookBox");
+        if (g_dealloc_box_cls != Nil) {
+            g_dealloc_box_ivar = class_getInstanceVariable(g_dealloc_box_cls, "_sdr_hooks");
+        }
+        return;
+    }
+    class_addIvar(cls, "_sdr_hooks", sizeof(void *), 3, "^v");
+    class_addMethod(cls, sel_registerName("dealloc"), (IMP)sdr_dealloc_box_dealloc, "v@:");
+    objc_registerClassPair(cls);
+    g_dealloc_box_cls = cls;
+    g_dealloc_box_ivar = class_getInstanceVariable(cls, "_sdr_hooks");
+}
+
+void sdr_objc_add_dealloc_hook(void *obj, void *trampoline, int64_t gc_handle)
+{
+    if (obj == NULL || trampoline == NULL) {
+        if (gc_handle != 0) gc_handle_free(gc_handle);
+        return;
+    }
+    pthread_once(&g_dealloc_box_once, init_dealloc_box_class);
+    if (g_dealloc_box_cls == Nil || g_dealloc_box_ivar == NULL) {
+        if (gc_handle != 0) gc_handle_free(gc_handle);
+        return;
+    }
+    sdr_dealloc_hook_node_t *node = (sdr_dealloc_hook_node_t *)malloc(sizeof(sdr_dealloc_hook_node_t));
+    if (node == NULL) abort();
+    node->trampoline = (void (*)(int64_t))trampoline;
+    node->gc_handle = gc_handle;
+
+    ptrdiff_t off = ivar_getOffset(g_dealloc_box_ivar);
+    pthread_mutex_lock(&g_dealloc_box_mu);
+    id box = objc_getAssociatedObject((id)obj, &g_dealloc_hook_assoc_key);
+    if (box == nil) {
+        typedef id (*alloc_fn)(id, SEL);
+        box = ((alloc_fn)objc_msgSend)((id)g_dealloc_box_cls, sel_registerName("alloc"));
+        box = ((alloc_fn)objc_msgSend)(box, sel_registerName("init"));
+        if (box == nil) {
+            pthread_mutex_unlock(&g_dealloc_box_mu);
+            free(node);
+            if (gc_handle != 0) gc_handle_free(gc_handle);
+            return;
+        }
+        *(sdr_dealloc_hook_node_t **)((char *)box + off) = NULL;
+        objc_setAssociatedObject((id)obj, &g_dealloc_hook_assoc_key, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_release(box);
+    }
+    sdr_dealloc_hook_node_t **slot = (sdr_dealloc_hook_node_t **)((char *)box + off);
+    node->next = *slot;
+    *slot = node;
+    pthread_mutex_unlock(&g_dealloc_box_mu);
 }
 
 /* ---- Objective-C Block ABI Bridge (refcounted + GC-handle rooted) ---- */
@@ -529,6 +641,7 @@ const char *sdr_objc_nsstring_to_utf8(void *nsstr) { (void)nsstr; return ""; }
 int32_t sdr_objc_add_protocol(void *cls, const char *proto_name) { (void)cls; (void)proto_name; return 0; }
 void sdr_objc_set_associated_handle(void *obj, const void *key, int64_t handle) { (void)obj; (void)key; if (handle != 0) gc_handle_free(handle); }
 int64_t sdr_objc_get_associated_handle(void *obj, const void *key) { (void)obj; (void)key; return 0; }
+void sdr_objc_add_dealloc_hook(void *obj, void *trampoline, int64_t gc_handle) { (void)obj; (void)trampoline; if (gc_handle != 0) gc_handle_free(gc_handle); }
 void *sdr_objc_block_new_0(void *trampoline, int64_t gc_handle) { (void)trampoline; if (gc_handle != 0) gc_handle_free(gc_handle); return NULL; }
 void *sdr_objc_block_new_1p(void *trampoline, int64_t gc_handle) { (void)trampoline; if (gc_handle != 0) gc_handle_free(gc_handle); return NULL; }
 void *sdr_objc_block_new_2p(void *trampoline, int64_t gc_handle) { (void)trampoline; if (gc_handle != 0) gc_handle_free(gc_handle); return NULL; }

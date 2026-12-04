@@ -6,8 +6,8 @@
 
 use std.option.{Option, Some, None}
 use std.generic.{
-    Unit, Prod, Field, Datatype, Proxy,
-    labelName, proxyOf, proxyField, proxyDatatype, proxyDatatypeLabel, proxyProdL, proxyProdR
+    Prod, Field, CStruct, Proxy,
+    labelName, proxyOf, proxyField, proxyCStruct, proxyCStructLabel, proxyProdL, proxyProdR
 }
 
 /// Phantom-typed, GC-managed Objective-C object handle.
@@ -247,24 +247,48 @@ pub def objcAddMethod(cls: Ptr, selName: String, imp: Ptr, typeEnc: String): Boo
 pub def objcAddMethodTyped(cls: Ptr, selName: String, imp: CFnPtr a, typeEnc: String): Bool =
     c_class_addMethod(cls, c_sel_registerName(selName), sys.ffi.fnPtrRaw(imp), typeEnc)
 
-/// Objective-C runtime `@encode` type encoding (pure userland via `std.generic.Proxy`).
+/// Structural field-list encoding for `extern data` C structs (`Field`, `Prod`).
 ///
-/// Derive automatically for any `extern data` C struct via `extern data CGPoint : ObjcEncode { ... }`
-/// or for transparent newtypes over raw C ABI types via `pub instance ObjcEncode MyHandle`.
+/// Kept separate from `ObjcEncode` / `ObjcReturn` so `std.generic` combinators (`Unit`,
+/// `Prod`, `Field`, `Datatype`) cannot be passed directly as Objective-C method parameters
+/// or return types.
+pub concept ObjcFields a {
+    /// Concatenate the Objective-C `@encode` strings of every field in `a`.
+    def objcEncodeFields(p: Proxy a): String
+}
+
+/// Objective-C runtime `@encode` type encoding for method parameters and `extern data`
+/// struct fields (pure userland via `std.generic.{Proxy, CStruct}`).
 ///
-/// Note: Only raw C ABI types (`Ptr`, `ScopedPtr`, `Option Ptr`, scalars, `String`, `GCHandle`,
-/// `CFnPtr`, and `extern data` C structs) implement `ObjcEncode`. GC-boxed `ForeignPtr` wrappers
-/// (`Id a`, `WeakId a`, `DispatchQueue`) are intentionally excluded because Objective-C `IMP`
-/// callbacks receive raw Objective-C `id` pointers rather than Sidra GC `ForeignPtr` boxes; accept
-/// `Ptr` / `Option Ptr` at the callback boundary and retain/adopt with `idRetain` / `idAdopt`.
+/// Derive automatically for any `extern data` C struct via:
+/// - `extern data CGPoint : ObjcEncode { x: Float, y: Float }` (for parameter / field positions)
+/// - `extern data CGPoint : ObjcEncode, ObjcReturn { x: Float, y: Float }` (also valid as IMP return type)
+/// or for transparent newtypes over raw C ABI types via `instance ObjcEncode MyHandle`.
+///
+/// Notes:
+/// - Regular (non-`extern`) Sidra `data` records lower to `std.generic.Datatype` rather than
+///   `std.generic.CStruct` and are intentionally rejected so GC-boxed Sidra layouts can never
+///   be registered as by-value C structs.
+/// - `Void` is intentionally excluded from `ObjcEncode` (use `ObjcReturn` for `Void` return types).
+/// - `Char` encodes as `"C"` (`unsigned char`, matching Sidra's unsigned `0..255` `Char` and
+///   `zeroext i8` C ABI trampoline).
+/// - `Ptr`, `ScopedPtr`, and `Option Ptr` default to `"@"` (Objective-C object `id`); for `SEL`
+///   (`":"`), `Class` (`"#"`), or opaque `void *` (`"^v"`), define a transparent newtype with a
+///   custom `ObjcEncode` / `ObjcReturn` instance or pass an explicit encoding via `objcAddMethodTyped`.
+/// - `String` encodes as `"*"` (`const char *`); when passed to or returned from an IMP, the C
+///   pointer aliases Sidra's GC-managed string buffer, so callers retaining it beyond the immediate
+///   call must copy it (or bridge via `NSString`).
+/// - GC-boxed `ForeignPtr` wrappers (`Id a`, `WeakId a`, `DispatchQueue`) are intentionally
+///   excluded because Objective-C `IMP` callbacks receive raw Objective-C `id` pointers rather
+///   than Sidra GC `ForeignPtr` boxes; accept `Ptr` / `Option Ptr` at the callback boundary and
+///   retain/adopt with `idRetain` / `idAdopt`.
 pub concept ObjcEncode a {
     /// Compute the Objective-C runtime type encoding string for `a` (e.g. `"q"`, `"d"`, `"@"`, `"{CGPoint=dd}"`).
     def objcEncode(p: Proxy a): String
 }
 
-instance ObjcEncode Void { def objcEncode(_) = "v" }
 instance ObjcEncode Bool { def objcEncode(_) = "B" }
-instance ObjcEncode Char { def objcEncode(_) = "c" }
+instance ObjcEncode Char { def objcEncode(_) = "C" }
 instance ObjcEncode Int32 { def objcEncode(_) = "i" }
 instance ObjcEncode Int { def objcEncode(_) = "q" }
 instance ObjcEncode Float32 { def objcEncode(_) = "f" }
@@ -275,13 +299,43 @@ instance ObjcEncode ScopedPtr { def objcEncode(_) = "@" }
 instance ObjcEncode (Option Ptr) { def objcEncode(_) = "@" }
 instance ObjcEncode (GCHandle a) { def objcEncode(_) = "q" }
 instance ObjcEncode (CFnPtr a) { def objcEncode(_) = "^?" }
-instance ObjcEncode Unit { def objcEncode(_) = "" }
-instance (ObjcEncode a) => ObjcEncode (Field l a) { def objcEncode(p) = objcEncode(proxyField(p)) }
-instance (ObjcEncode a, ObjcEncode b) => ObjcEncode (Prod a b) {
-    def objcEncode(p) = objcEncode(proxyProdL(p)) + objcEncode(proxyProdR(p))
+
+instance (ObjcEncode a) => ObjcFields (Field l a) {
+    def objcEncodeFields(p) = objcEncode(proxyField(p))
 }
-instance (KnownLabel l, ObjcEncode a) => ObjcEncode (Datatype l a) {
-    def objcEncode(p) = "{" + labelName(proxyDatatypeLabel(p)) + "=" + objcEncode(proxyDatatype(p)) + "}"
+instance (ObjcFields a, ObjcFields b) => ObjcFields (Prod a b) {
+    def objcEncodeFields(p) = objcEncodeFields(proxyProdL(p)) + objcEncodeFields(proxyProdR(p))
+}
+instance (KnownLabel l, ObjcFields a) => ObjcEncode (CStruct l a) {
+    def objcEncode(p) = "{" + labelName(proxyCStructLabel(p)) + "=" + objcEncodeFields(proxyCStruct(p)) + "}"
+}
+
+/// Objective-C runtime `@encode` type encoding for method return positions (`Void` plus all
+/// returnable raw C ABI scalars, pointers, and `extern data` C structs).
+///
+/// Derive for `extern data` C structs returned by value from Objective-C `IMP` callbacks via
+/// `extern data CGRect : ObjcEncode, ObjcReturn { ... }`, or for transparent newtypes via
+/// `instance ObjcReturn MyStatus`. Note: returning `String` (`"*"`) exposes a pointer into
+/// Sidra's GC-managed buffer; callers retaining it beyond the call must copy it or use `NSString`.
+pub concept ObjcReturn r {
+    /// Compute the Objective-C runtime return type encoding string for `r` (e.g. `"v"`, `"q"`, `"{CGRect=...}"`).
+    def objcEncodeReturn(p: Proxy r): String
+}
+
+instance ObjcReturn Void { def objcEncodeReturn(_) = "v" }
+instance ObjcReturn Bool { def objcEncodeReturn(_) = "B" }
+instance ObjcReturn Char { def objcEncodeReturn(_) = "C" }
+instance ObjcReturn Int32 { def objcEncodeReturn(_) = "i" }
+instance ObjcReturn Int { def objcEncodeReturn(_) = "q" }
+instance ObjcReturn Float32 { def objcEncodeReturn(_) = "f" }
+instance ObjcReturn Float { def objcEncodeReturn(_) = "d" }
+instance ObjcReturn String { def objcEncodeReturn(_) = "*" }
+instance ObjcReturn Ptr { def objcEncodeReturn(_) = "@" }
+instance ObjcReturn (Option Ptr) { def objcEncodeReturn(_) = "@" }
+instance ObjcReturn (GCHandle a) { def objcEncodeReturn(_) = "q" }
+instance ObjcReturn (CFnPtr a) { def objcEncodeReturn(_) = "^?" }
+instance (KnownLabel l, ObjcFields a) => ObjcReturn (CStruct l a) {
+    def objcEncodeReturn(p) = "{" + labelName(proxyCStructLabel(p)) + "=" + objcEncodeFields(proxyCStruct(p)) + "}"
 }
 
 /// Marker concept for raw Objective-C `self` / `_cmd` pointer ABI types (`Ptr`, `ScopedPtr`,
@@ -298,7 +352,8 @@ instance ObjcPtrLike (Option Ptr) { def objcPtrLikeWitness(_) = () }
 /// Objective-C method implementation signature encoding for functions taking `(self, _cmd, ...)`
 /// and `CFnPtr` values wrapping them (0 to 6 extra arguments).
 pub concept ObjcMethodSig f {
-    /// Compute the Objective-C runtime method encoding string (e.g. `"v@:q"`) from a `Proxy f`.
+    /// Compute the Objective-C runtime method encoding string (e.g. `"v@:q"`) from a `Proxy f`
+    /// without evaluating any value of type `f`.
     def objcMethodEncodingProxy(p: Proxy f): String
 }
 
@@ -350,64 +405,68 @@ instance (ObjcMethodSig f) => ObjcMethodSig (CFnPtr f) {
     def objcMethodEncodingProxy(p) = objcMethodEncodingProxy(proxyCFnInner(p))
 }
 
-instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode r) => ObjcMethodSig ((s, c) -> r) {
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcReturn r) => ObjcMethodSig ((s, c) -> r) {
     def objcMethodEncodingProxy(p) = {
         let _ = objcPtrLikeWitness(proxyFn2A0(p));
         let _ = objcPtrLikeWitness(proxyFn2A1(p));
-        objcEncode(proxyFn2R(p)) + "@:"
+        objcEncodeReturn(proxyFn2R(p)) + "@:"
     }
 }
 
-instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode r) => ObjcMethodSig ((s, c, a0) -> r) {
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcReturn r) => ObjcMethodSig ((s, c, a0) -> r) {
     def objcMethodEncodingProxy(p) = {
         let _ = objcPtrLikeWitness(proxyFn3A0(p));
         let _ = objcPtrLikeWitness(proxyFn3A1(p));
-        objcEncode(proxyFn3R(p)) + "@:" + objcEncode(proxyFn3A2(p))
+        objcEncodeReturn(proxyFn3R(p)) + "@:" + objcEncode(proxyFn3A2(p))
     }
 }
 
-instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode r) => ObjcMethodSig ((s, c, a0, a1) -> r) {
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcReturn r) => ObjcMethodSig ((s, c, a0, a1) -> r) {
     def objcMethodEncodingProxy(p) = {
         let _ = objcPtrLikeWitness(proxyFn4A0(p));
         let _ = objcPtrLikeWitness(proxyFn4A1(p));
-        objcEncode(proxyFn4R(p)) + "@:" + objcEncode(proxyFn4A2(p)) + objcEncode(proxyFn4A3(p))
+        objcEncodeReturn(proxyFn4R(p)) + "@:" + objcEncode(proxyFn4A2(p)) + objcEncode(proxyFn4A3(p))
     }
 }
 
-instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode a2, ObjcEncode r) => ObjcMethodSig ((s, c, a0, a1, a2) -> r) {
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode a2, ObjcReturn r) => ObjcMethodSig ((s, c, a0, a1, a2) -> r) {
     def objcMethodEncodingProxy(p) = {
         let _ = objcPtrLikeWitness(proxyFn5A0(p));
         let _ = objcPtrLikeWitness(proxyFn5A1(p));
-        objcEncode(proxyFn5R(p)) + "@:" + objcEncode(proxyFn5A2(p)) + objcEncode(proxyFn5A3(p)) + objcEncode(proxyFn5A4(p))
+        objcEncodeReturn(proxyFn5R(p)) + "@:" + objcEncode(proxyFn5A2(p)) + objcEncode(proxyFn5A3(p)) + objcEncode(proxyFn5A4(p))
     }
 }
 
-instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode a2, ObjcEncode a3, ObjcEncode r) => ObjcMethodSig ((s, c, a0, a1, a2, a3) -> r) {
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode a2, ObjcEncode a3, ObjcReturn r) => ObjcMethodSig ((s, c, a0, a1, a2, a3) -> r) {
     def objcMethodEncodingProxy(p) = {
         let _ = objcPtrLikeWitness(proxyFn6A0(p));
         let _ = objcPtrLikeWitness(proxyFn6A1(p));
-        objcEncode(proxyFn6R(p)) + "@:" + objcEncode(proxyFn6A2(p)) + objcEncode(proxyFn6A3(p)) + objcEncode(proxyFn6A4(p)) + objcEncode(proxyFn6A5(p))
+        objcEncodeReturn(proxyFn6R(p)) + "@:" + objcEncode(proxyFn6A2(p)) + objcEncode(proxyFn6A3(p)) + objcEncode(proxyFn6A4(p)) + objcEncode(proxyFn6A5(p))
     }
 }
 
-instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode a2, ObjcEncode a3, ObjcEncode a4, ObjcEncode r) => ObjcMethodSig ((s, c, a0, a1, a2, a3, a4) -> r) {
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode a2, ObjcEncode a3, ObjcEncode a4, ObjcReturn r) => ObjcMethodSig ((s, c, a0, a1, a2, a3, a4) -> r) {
     def objcMethodEncodingProxy(p) = {
         let _ = objcPtrLikeWitness(proxyFn7A0(p));
         let _ = objcPtrLikeWitness(proxyFn7A1(p));
-        objcEncode(proxyFn7R(p)) + "@:" + objcEncode(proxyFn7A2(p)) + objcEncode(proxyFn7A3(p)) + objcEncode(proxyFn7A4(p)) + objcEncode(proxyFn7A5(p)) + objcEncode(proxyFn7A6(p))
+        objcEncodeReturn(proxyFn7R(p)) + "@:" + objcEncode(proxyFn7A2(p)) + objcEncode(proxyFn7A3(p)) + objcEncode(proxyFn7A4(p)) + objcEncode(proxyFn7A5(p)) + objcEncode(proxyFn7A6(p))
     }
 }
 
-instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode a2, ObjcEncode a3, ObjcEncode a4, ObjcEncode a5, ObjcEncode r) => ObjcMethodSig ((s, c, a0, a1, a2, a3, a4, a5) -> r) {
+instance (ObjcPtrLike s, ObjcPtrLike c, ObjcEncode a0, ObjcEncode a1, ObjcEncode a2, ObjcEncode a3, ObjcEncode a4, ObjcEncode a5, ObjcReturn r) => ObjcMethodSig ((s, c, a0, a1, a2, a3, a4, a5) -> r) {
     def objcMethodEncodingProxy(p) = {
         let _ = objcPtrLikeWitness(proxyFn8A0(p));
         let _ = objcPtrLikeWitness(proxyFn8A1(p));
-        objcEncode(proxyFn8R(p)) + "@:" + objcEncode(proxyFn8A2(p)) + objcEncode(proxyFn8A3(p)) + objcEncode(proxyFn8A4(p)) + objcEncode(proxyFn8A5(p)) + objcEncode(proxyFn8A6(p)) + objcEncode(proxyFn8A7(p))
+        objcEncodeReturn(proxyFn8R(p)) + "@:" + objcEncode(proxyFn8A2(p)) + objcEncode(proxyFn8A3(p)) + objcEncode(proxyFn8A4(p)) + objcEncode(proxyFn8A5(p)) + objcEncode(proxyFn8A6(p)) + objcEncode(proxyFn8A7(p))
     }
 }
 
 /// Derive the Objective-C runtime method type encoding string (e.g. `"v@:q"`) from any
-/// `(self, _cmd, ...)` function or `CFnPtr` using userland `ObjcEncode` / `ObjcMethodSig`.
+/// `(self, _cmd, ...)` function or `CFnPtr` using userland `ObjcEncode` / `ObjcReturn` / `ObjcMethodSig`.
+///
+/// Unlike the removed compile-time `sys.objc.methodEncoding` intrinsic, this is a regular
+/// call-by-value Sidra function and evaluates `fn` once; pass a `Proxy f` to
+/// `objcMethodEncodingProxy` if you need an encoding without evaluating an expression.
 pub def (ObjcMethodSig f) => objcMethodEncoding(fn: f): String =
     objcMethodEncodingProxy(proxyOf(fn))
 
